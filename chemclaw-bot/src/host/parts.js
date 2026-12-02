@@ -286,7 +286,7 @@ export function install(rt) {
   async function contextLines(session) {
     const route = session.requestHeader()?.config
     if (!route?.provider || !route?.model) return undefined
-    const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
+    const info = await rt.resolveContextModel(route.provider, route.model)
     return linesFor({ window: info.context?.contextWindow, reserve: route.maxTokens ?? info.defaultMaxTokens, checkRatio: config.checkRatio })
   }
 
@@ -599,7 +599,7 @@ export function install(rt) {
       lines.push({ who: line.who, text: line.who === 'you' || line.who === 'user' ? line.text.replace(/^(?:You|User): /, '') : line.text })
       if (lines.length >= STEWARD_LINES) break
     }
-    const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
+    const info = await rt.resolveContextModel(route.provider, route.model).catch(() => undefined)
     // The decision needs no long thinking.
     const off = info?.reasoning?.efforts?.some(effort => effort.id === 'off')
     const callOptions = {
