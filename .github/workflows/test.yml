@@ -40,9 +40,10 @@ jobs:
       - name: Install current desktop-pinned DSH
         run: |
           dsh_version="$(node -p 'require("../app/package.json").dependencies["@deepseek-ai/dsh"]')"
-          test -n "$dsh_version" && test "$dsh_version" != undefined
+          harness_version="$(node -p 'require("./dev/harness/package.json").dependencies["@deepseek-ai/dsh"]')"
+          test -n "$dsh_version" && test "$dsh_version" != undefined && test "$dsh_version" = "$harness_version"
           echo "Testing DSH $dsh_version (pinned by app/package.json)"
-          npm run harness -- --no-save "@deepseek-ai/dsh@$dsh_version"
+          npm run harness
       - run: npm test
       - run: node scripts/build-client.mjs --check
       - run: npm run lint
