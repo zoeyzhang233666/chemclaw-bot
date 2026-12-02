@@ -17,6 +17,23 @@ test('task routing chooses the assigned chain skill and skips greetings and prov
   assert.equal(selectTaskSkill('研究聚氨酯产业链全景', []), undefined)
 })
 
+test('simple chat leaves the catalog registered and skips capability expansion and skill reads', async () => {
+  const ctx = fakeContext({ services: { skills: { get: () => assert.fail('Skill read during simple chat') } } })
+  let catalogChecks = 0
+  const rt = {
+    ctx, groupOwners: new Map(), isBotSession: () => true,
+    ensureUserSkillCatalog: () => { catalogChecks += 1; return true },
+    get state() { throw new Error('Manual skill catalog scanned without a slash invocation') },
+    selfOf: () => 'expert', botOf: () => ({ capabilities: ['chain'] }),
+    expandCapabilities: () => assert.fail('Capabilities expanded during simple chat'),
+  }
+  install(rt)
+  const hook = ctx.listeners.get('agent/pre-step')[0]
+  const decision = { kind: 'enter', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '你好，介绍你自己' }] }] }
+  assert.equal(await hook({ agent: { id: 'expert' }, signal: new AbortController().signal }, async () => decision), decision)
+  assert.equal(catalogChecks, 1)
+})
+
 test('matched skill loads through the scoped registry once and remains available for later steps', async () => {
   const calls = []
   const ctx = fakeContext({ services: {
