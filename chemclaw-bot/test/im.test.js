@@ -793,7 +793,7 @@ test('WeChat retries a failed route save before advancing the cursor or acceptin
   })
   const adapter = { ...weixin, connect(fields, env, handlers) {
     runtime = env.runtime
-    return weixin.connect({ ...fields, token: 'isolated-fixture', baseUrl: '' }, {
+    return weixin.connect({ ...fields, token: 'mock-wechat-token', baseUrl: '' }, {
       ...env,
       config: { api: 'https://ilink.invalid/' },
       runtime: { ...runtime, set: patch => {
