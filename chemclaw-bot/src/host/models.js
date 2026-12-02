@@ -16,12 +16,31 @@ export function install(rt) {
   let catalogCache = { at: 0, value: [] }
   let catalogPending
   let catalogGeneration = 0
-  const dropCatalog = () => { catalogCache = { at: 0, value: [] }; catalogGeneration += 1; catalogPending = undefined }
+  const pendingContextModels = new Map()
+  const dropCatalog = () => {
+    catalogCache = { at: 0, value: [] }
+    catalogGeneration += 1
+    catalogPending = undefined
+    pendingContextModels.clear()
+  }
   // A model's thinking levels, resolved once and kept for a short while: they change
   // only with the provider, which also drops the catalog cache.
   const reasoningCache = new Map()
   ctx.on?.('llm/adapters-updated', () => { dropCatalog(); reasoningCache.clear() })
   for (const name of ['credentials/reference-updated', 'settings/document-updated']) ctx.on?.(name, dropCatalog)
+
+  // Concurrent group context checks can share a lookup for the same route.
+  // Each new lookup reads fresh metadata for the pressure checks.
+  function resolveContextModel(provider, model) {
+    const key = JSON.stringify([provider, model])
+    const current = pendingContextModels.get(key)
+    if (current) return current
+    const lookup = Promise.resolve().then(() => ctx.llm.resolveModelInfo(provider, model)).finally(() => {
+      if (pendingContextModels.get(key) === lookup) pendingContextModels.delete(key)
+    })
+    pendingContextModels.set(key, lookup)
+    return lookup
+  }
 
   // The thinking levels a model serves: `{efforts: [{id, name, description?}],
   // defaultEffort?}`, or undefined when it has none or the provider cannot say.
@@ -335,7 +354,7 @@ export function install(rt) {
   Object.assign(rt, {
     assembleLlm,
     catalog, cachedCatalog: () => catalogCache.value, cachedDefault: () => pickDefault(catalogCache.value),
-    defaultRef, defaultModel, defaultEffort, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
+    defaultRef, defaultModel, defaultEffort, resolveModel, desiredModel, resolveContextModel, reasoningOf, resolveEffort, desiredEffort,
     selectSessionModel, applyModel, waitForModel, syncModels, selectAgentModel, syncLiveModels,
     dropCatalog, initializeApiHubDefault,
   })

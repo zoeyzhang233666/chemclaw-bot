@@ -7,6 +7,46 @@ const PROVIDERS = {
   ollama: [{ id: 'kimi-k3' }, { id: 'deepseek-v4-pro' }],
 }
 
+test('parallel context checks share only an in-flight lookup for the exact route', async () => {
+  const listeners = new Map()
+  const requests = []
+  const ctx = {
+    on: (event, listener) => listeners.set(event, listener),
+    llm: { resolveModelInfo: (provider, model) => {
+      const request = Promise.withResolvers()
+      requests.push({ provider, model, ...request })
+      return request.promise
+    } },
+  }
+  const rt = { ctx }
+  install(rt)
+  const resolve = rt.resolveContextModel
+  const first = resolve('apihub', 'flash')
+  assert.equal(resolve('apihub', 'flash'), first)
+  const other = resolve('deepseek', 'flash')
+  await Promise.resolve()
+  assert.deepEqual(requests.map(({ provider, model }) => [provider, model]), [['apihub', 'flash'], ['deepseek', 'flash']])
+
+  listeners.get('llm/adapters-updated')()
+  const updated = resolve('apihub', 'flash')
+  assert.notEqual(updated, first)
+  requests[0].resolve({ context: { contextWindow: 200_000 } })
+  requests[1].resolve({ context: { contextWindow: 100_000 } })
+  await Promise.all([first, other])
+  assert.equal(resolve('apihub', 'flash'), updated)
+  requests[2].reject(new Error('provider unavailable'))
+  await assert.rejects(updated, /provider unavailable/)
+
+  const retry = resolve('apihub', 'flash')
+  await Promise.resolve()
+  requests[3].resolve({ context: { contextWindow: 64_000 } })
+  assert.equal((await retry).context.contextWindow, 64_000)
+  const fresh = resolve('apihub', 'flash')
+  await Promise.resolve()
+  requests[4].resolve({ context: { contextWindow: 32_000 } })
+  assert.equal((await fresh).context.contextWindow, 32_000)
+})
+
 test('concurrent model requests share discovery, including an empty catalog', async () => {
   const rt = runtime()
   let calls = 0
