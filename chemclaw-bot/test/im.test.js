@@ -82,9 +82,20 @@ const TEAM = () => ({
   revision: 0,
 })
 
-async function start({ platform = 'telegram', adapter, seed, services = {} } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'chemclaw-im-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(seed ?? TEAM()))
+const weixinTeam = () => ({
+  ...TEAM(),
+  im: { connections: { im_wx: {
+    id: 'im_wx', platform: 'weixin', botId: 'a', enabled: true, secrets: {},
+    paired: [{ id: 'u1', at: 1 }], chats: { u1: { kind: 'direct', at: 1 } },
+  } } },
+})
+
+async function start({ platform = 'telegram', adapter, seed, home, services = {} } = {}) {
+  if (home === undefined) {
+    home = mkdtempSync(join(tmpdir(), 'chemclaw-im-'))
+    seed ??= TEAM()
+  }
+  if (seed !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const ctx = fakeContext({ services })
   const prompts = []
   let nextSession = 0
@@ -123,9 +134,12 @@ async function start({ platform = 'telegram', adapter, seed, services = {} } = {
   }
   const fireApprovals = (request, next) => Promise.all((ctx.listeners.get('approval/request') ?? [])
     .map(listener => listener(request, next)))
-  const stop = async () => {
+  const close = async () => {
     adapters[platform] = real
     await ctx.dispose()
+  }
+  const stop = async () => {
+    await close()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
   const flush = async () => { await delay(10) }
@@ -136,7 +150,7 @@ async function start({ platform = 'telegram', adapter, seed, services = {} } = {
     emitEvent(sessionId, 'turn/start', { turn: prompts.length })
     emitEvent(sessionId, 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from the chat' }] })
   }
-  return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, fireApprovals, imTurn, stop, flush, platform }
+  return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, fireApprovals, imTurn, close, stop, flush, platform }
 }
 
 const FIELDS = { telegram: { token: 'tok-1234' }, dingtalk: { clientId: 'cli-1', clientSecret: 'sec-1234' } }
@@ -660,6 +674,240 @@ test('reply origin: the turn ending stops later output from going out', async (t
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'late' }] } })
   await s.flush()
   assert.equal(s.fake.sent.length, 0)
+})
+
+
+test('WeChat queued reply origin survives restart only for matching pairing, target and Session', async (t) => {
+  const opts = { platform: 'weixin' }
+  const first = await start({ ...opts, seed: weixinTeam() })
+  let current = first
+  t.after(() => current.stop())
+  await first.rt.imEndpoint('im-retry', { id: 'im_wx' })
+  const inbound = (s, text) => s.fake.handlers.onMessage({
+    chat: { key: 'u1', kind: 'direct' }, sender: { id: 'u1' }, text,
+  })
+  const admit = (s, prompt, sessionId = 'a', extra = {}) =>
+    s.emitEvent(sessionId, 'user/message', { source: { kind: 'user', rpcId: prompt.requestId, ...extra }, content: prompt.content })
+  const reply = (s, text, sessionId = 'a') =>
+    s.emitEvent(sessionId, 'assistant/message', { message: { content: [{ type: 'text', text }] } })
+
+  await inbound(first, 'finished before restart')
+  const finished = first.prompts.at(-1)
+  first.imTurn('a')
+  first.emitEvent('a', 'turn/end', {})
+  await first.rt.save({ required: true })
+  await inbound(first, 'queued for after restart')
+  const queued = first.prompts.at(-1)
+  await inbound(first, 'also queued')
+  const secondQueued = first.prompts.at(-1)
+  await inbound(first, 'queued before re-pairing')
+  const lastQueued = first.prompts.at(-1)
+
+  // Source metadata must be durably committed *before* the DSH queue accepts it.
+  const snapshot = JSON.parse(readFileSync(join(first.home, 'state.json'), 'utf8'))
+  const journal = snapshot.im.connections.im_wx.weixinRequests
+  assert.equal(Object.keys(journal).length, 4)
+  assert.deepEqual(journal[queued.requestId], { chatKey: 'u1', senderId: 'u1', binding: 'bot:a', pairedAt: 1 })
+  assert.equal(journal[finished.requestId].consumedOn, 'a')
+  assert.equal(JSON.stringify(journal).includes('queued for after restart'), false, 'never persist IM message text')
+  await first.close()
+
+  const restarted = current = await start({ ...opts, home: first.home })
+  await restarted.rt.imEndpoint('im-retry', { id: 'im_wx' })
+  restarted.emitEvent('a', 'turn/start', {})
+  admit(restarted, finished)
+  reply(restarted, 'duplicate must not claim a turn')
+  await restarted.flush()
+  assert.deepEqual(restarted.fake.sent, [])
+
+  // A queued request belongs to the originally bound Bot, not another Session.
+  restarted.emitEvent('a', 'turn/end', {})
+  restarted.emitEvent('a', 'turn/start', {})
+  admit(restarted, queued, 'b')
+  reply(restarted, 'not the bound Bot', 'b')
+  admit(restarted, queued)
+  admit(restarted, finished)
+  reply(restarted, 'reply after restart')
+  await restarted.flush()
+  assert.deepEqual(restarted.fake.sent.map(entry => [entry.chat.key, entry.text]), [['u1', 'reply after restart']])
+
+  // Non-IM work in a turn still invalidates its destination.
+  restarted.emitEvent('a', 'turn/end', {})
+  restarted.emitEvent('a', 'turn/start', {})
+  admit(restarted, secondQueued)
+  restarted.emitEvent('a', 'user/message', { source: { kind: 'tool-jobs', form: 'notice' } })
+  reply(restarted, 'background result must stay private')
+  await restarted.flush()
+  assert.equal(restarted.fake.sent.length, 1)
+  await restarted.rt.save({ required: true })
+
+  // Re-pairing the same user ID cannot revive a request from the old pairing.
+  await restarted.rt.imEndpoint('im-unpair', { id: 'im_wx', senderId: 'u1' })
+  await inbound(restarted, 'pair again')
+  await restarted.rt.imEndpoint('im-pair', { id: 'im_wx', senderId: 'u1', allow: true })
+  restarted.fake.sent.length = 0
+  restarted.emitEvent('a', 'turn/end', {})
+  restarted.emitEvent('a', 'turn/start', {})
+  admit(restarted, lastQueued)
+  reply(restarted, 'previous pairing must not be restored')
+  await restarted.flush()
+  assert.deepEqual(restarted.fake.sent, [])
+})
+
+test('WeChat restored queued request refuses a rebound chat and a non-user source', async (t) => {
+  const s = await start({ platform: 'weixin', seed: weixinTeam() })
+  t.after(s.stop)
+  await s.rt.imEndpoint('im-retry', { id: 'im_wx' })
+  await s.fake.handlers.onMessage({ chat: { key: 'u1', kind: 'direct' }, sender: { id: 'u1' }, text: 'pending message' })
+  const req = s.prompts.at(-1)
+  const conn = s.rt.state.im.connections.im_wx
+  assert.ok(conn.weixinRequests[req.requestId])
+  // Source spoofing with another principal never claims an IM route.
+  s.emitEvent('a', 'turn/start', {})
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', principal: 'another-user', rpcId: req.requestId } })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'private' }] } })
+  await s.flush()
+  assert.deepEqual(s.fake.sent, [])
+
+  // Retargeting the chat to another Bot invalidates the saved route.
+  conn.chats.u1.target = { botId: 'b' }
+  await s.rt.save({ required: true })
+  s.emitEvent('a', 'turn/end', {})
+  s.emitEvent('a', 'turn/start', {})
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: req.requestId } })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'wrong target' }] } })
+  await s.flush()
+  assert.deepEqual(s.fake.sent, [])
+})
+
+test('WeChat retries a failed route save before advancing the cursor or accepting the message', { timeout: 8000 }, async t => {
+  const weixin = adapters.weixin
+  const polling = Promise.withResolvers()
+  const releaseBatch = Promise.withResolvers()
+  const failed = Promise.withResolvers()
+  const acknowledged = Promise.withResolvers()
+  const pollCursors = []
+  let runtime
+  const message = (text, messageId) => ({
+    from_user_id: 'u1', message_id: messageId, item_list: [{ type: 1, text_item: { text } }],
+  })
+  const adapter = { ...weixin, connect(fields, env, handlers) {
+    runtime = env.runtime
+    return weixin.connect({ ...fields, token: 'mock-wechat-token', baseUrl: '' }, {
+      ...env,
+      config: { api: 'https://ilink.invalid/' },
+      runtime: { ...runtime, set: patch => {
+        runtime.set(patch)
+        if (patch.cursor === 'after-batch') acknowledged.resolve(runtime.get())
+      } },
+      async fetch(url, { signal, body }) {
+        if (!new URL(url).pathname.endsWith('/getupdates')) return Response.json({ ret: 0 })
+        const cursor = JSON.parse(body).get_updates_buf
+        pollCursors.push(cursor)
+        if (cursor === 'after-batch') {
+          return new Promise((_, reject) => {
+            if (signal.aborted) reject(signal.reason)
+            else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          })
+        }
+        polling.resolve()
+        await releaseBatch.promise
+        return Response.json({ ret: 0, get_updates_buf: 'after-batch', msgs: [
+          message('first message without a dedup id'),
+          message('retry this message', 'wx-2'),
+        ] })
+      },
+    }, handlers)
+  } }
+  const s = await start({ platform: 'weixin', seed: weixinTeam(), adapter })
+  t.after(() => { releaseBatch.resolve(); return s.stop() })
+  const save = s.rt.save
+  let submissions = 0
+  s.rt.save = async options => {
+    if (options?.required && ++submissions === 2) {
+      failed.resolve()
+      throw Object.assign(new Error('simulated full disk'), { code: 'ENOSPC' })
+    }
+    return save(options)
+  }
+  await polling.promise
+  releaseBatch.resolve()
+  await failed.promise
+  assert.equal(runtime.get().cursor ?? '', '')
+  assert.deepEqual(runtime.get().recentInbound ?? [], [])
+  assert.equal(s.prompts.length, 1)
+  const after = await acknowledged.promise
+  assert.equal(submissions, 3)
+  assert.equal(after.cursor, 'after-batch')
+  assert.deepEqual(after.recentInbound, [JSON.stringify(['u1', 'wx-2'])])
+  assert.deepEqual(pollCursors, ['', 'after-batch'])
+  assert.deepEqual(s.prompts.map(prompt => prompt.content[0].text), ['first message without a dedup id', 'retry this message'])
+  const persisted = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8'))
+  assert.equal(Object.keys(persisted.im.connections.im_wx.weixinRequests).length, 2)
+})
+
+test('WeChat replies and question cards wait for the consumption record to reach disk', async t => {
+  const s = await start({ platform: 'weixin', seed: weixinTeam() })
+  const receipt = Promise.withResolvers()
+  t.after(() => { receipt.resolve(); return s.stop() })
+  await s.rt.imEndpoint('im-retry', { id: 'im_wx' })
+  await s.fake.handlers.onMessage({ chat: { key: 'u1', kind: 'direct' }, sender: { id: 'u1' }, text: 'queued' })
+  const req = s.prompts.at(-1)
+  const save = s.rt.save
+  let written
+  s.rt.save = options => options?.required ? (written = receipt.promise.then(() => save(options))) : save(options)
+  s.imTurn('a')
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'reply after receipt' }] } })
+  s.rt.state.questions.a = { id: 'wechat-q', question: 'Continue now?', options: [{ label: 'yes' }] }
+  s.rt.imStateSaved()
+  await s.flush()
+  assert.ok(written)
+  assert.deepEqual(s.fake.sent, [])
+  receipt.resolve()
+  await written
+  await s.flush()
+  const persisted = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8'))
+  assert.equal(persisted.im.connections.im_wx.weixinRequests[req.requestId].consumedOn, 'a')
+  assert.equal(s.fake.sent.filter(entry => entry.text === 'reply after receipt').length, 1)
+  assert.equal(s.fake.sent.filter(entry => entry.text.includes('Continue now?')).length, 1)
+})
+
+test('WeChat holds replies after a failed receipt write so replay cannot duplicate a send', async t => {
+  const first = await start({ platform: 'weixin', seed: weixinTeam() })
+  let current = first
+  t.after(() => current.stop())
+  await first.rt.imEndpoint('im-retry', { id: 'im_wx' })
+  await first.fake.handlers.onMessage({ chat: { key: 'u1', kind: 'direct' }, sender: { id: 'u1' }, text: 'recoverable' })
+  const { requestId, content } = first.prompts.at(-1)
+  const replay = s => {
+    s.emitEvent('a', 'turn/start', { turn: 1 })
+    s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content })
+    s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'once only' }] } })
+  }
+  let failed = 0
+  first.rt.save = async options => {
+    if (options?.required) {
+      failed += 1
+      throw new Error('simulated lost receipt write')
+    }
+  }
+  replay(first)
+  await first.flush()
+  assert.equal(failed, 1)
+  assert.deepEqual(first.fake.sent, [])
+  const saved = JSON.parse(readFileSync(join(first.home, 'state.json'), 'utf8'))
+  assert.equal(saved.im.connections.im_wx.weixinRequests[requestId].consumedOn, undefined)
+  await first.close()
+
+  current = await start({ platform: 'weixin', home: first.home })
+  await current.rt.imEndpoint('im-retry', { id: 'im_wx' })
+  replay(current)
+  await current.rt.save({ required: true })
+  await current.flush()
+  assert.deepEqual(current.fake.sent.map(entry => entry.text), ['once only'])
+  replay(current)
+  await current.flush()
+  assert.deepEqual(current.fake.sent.map(entry => entry.text), ['once only'])
 })
 
 test('reply origin: a consumed IM rpcId is ignored without withdrawing or claiming an origin', async (t) => {

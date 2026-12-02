@@ -12,6 +12,7 @@
 // comes back with are kept so a later quote can name that message.
 // Protocol ported from dsh-im (MIT, see NOTICE).
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   detectImageMediaType, discardBody, FILE_LIMIT, IMAGE_LIMIT,
   isHttpUrl, mediaSignal, readCappedBytes,
@@ -36,6 +37,8 @@ const SESSION_EXPIRED = -14
 // Waits between attempts to open the session, from the reference client; the
 // last one repeats while the network stays down, like the poll's own retry.
 const START_RETRY_DELAYS_MS = [250, 1_000, 3_000]
+const ROUTE_SAVE_RETRY_MS = 1_000
+const ROUTE_SAVE_MAX_RETRY_MS = 30_000
 
 // iLink answers with the bare host (no trailing slash), and the request URL is
 // built by appending a path: normalize to exactly one slash either way.
@@ -194,13 +197,27 @@ export default {
           if (bytes !== undefined && bytes.length > 0) files.push({ name, data: bytes })
         }
       }
-      await handlers.onMessage({
+      const inbound = {
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
         text: texts.join('\n').trim(), images, files,
         mentioned: false, messageId: String(msg.client_id ?? msg.message_id ?? ''),
         quote: quotedOf(msg),
-      })
+      }
+      let backoff = ROUTE_SAVE_RETRY_MS
+      while (!stopped) {
+        if (await handlers.onMessage(inbound) !== false) {
+          if (!stopped && backoff !== ROUTE_SAVE_RETRY_MS) handlers.onStatus({ state: 'ready' })
+          return
+        }
+        // The host has declined the message before queueing. Hold this batch and
+        // cursor, including when earlier messages in the batch had no dedup ID.
+        if (backoff === ROUTE_SAVE_RETRY_MS && !stopped) {
+          handlers.onStatus({ state: 'connecting', error: 'Waiting to save the incoming WeChat message' })
+        }
+        await delay(backoff, undefined, { signal: stopping.signal }).catch(() => {})
+        backoff = Math.min(backoff * 2, ROUTE_SAVE_MAX_RETRY_MS)
+      }
     }
 
     const poll = async () => {
