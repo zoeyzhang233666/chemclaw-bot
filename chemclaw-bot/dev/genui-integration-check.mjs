@@ -50,16 +50,19 @@ const dismissPreview = async () => {
   if (await notice.isVisible()) await notice.click()
 }
 const open = async bot => { await dismissPreview(); await page.locator(`.bt-row[data-bot-id="${bot.id}"]`).first().click() }
+const openClassic = () => page.getByRole('button', { name: /^(Switch to classic Agent mode|切换经典 Agent 模式)$/ }).click()
 async function checkNativeAnswer() {
   const native = JSON.parse(readFileSync(join(home, 'native-fixture.json'), 'utf8'))
   const nativeCalls = logs().filter(entry => entry.session === native.sessionId)
   assert.equal(nativeCalls.filter(entry => entry.last.startsWith('[chemclaw-visual-delivery')).length, 1, 'fresh root Agent receives exactly one visual correction')
   assert.ok(nativeCalls.at(-1).last.startsWith('[chemclaw-visual-delivery'), 'correction adds only the missing view after preceding tools')
-  const expand = page.getByRole('button', { name: /展开其余.*会话|Show.*more.*sessions/i })
-  if (await expand.first().isVisible()) await expand.first().click()
-  const ungrouped = page.getByText(/^(未分组|Ungrouped)$/).first()
-  if (await ungrouped.isVisible()) await ungrouped.click()
-  await page.getByText(native.title, { exact: true }).first().click()
+  const row = `[data-row-key="session:${native.sessionId}"]`
+  await page.waitForFunction(selector => {
+    if (document.querySelector(selector)) return true
+    for (const folder of document.querySelectorAll('[data-row-key^="workspace:"][aria-expanded=false], button[data-row-key^="overflow:"][aria-expanded=false]')) folder.click()
+    return false
+  }, row)
+  await page.locator(row).click()
   await page.getByText('Synthetic compact answer card.', { exact: true }).waitFor({ timeout: 30_000 })
   await page.screenshot({ path: join(home, 'genui-native-answer.png') })
   console.log('ok   a fresh native Agent session automatically gains an inline card')
@@ -75,8 +78,7 @@ try {
   await settle()
   await dismissPreview()
   if (process.argv.includes('--native-only')) {
-    await page.locator('.bt-account').first().click()
-    await page.getByText(/^(Switch to classic Agent mode|切换经典 Agent 模式)$/).click()
+    await openClassic()
     await checkNativeAnswer()
     assert.deepEqual(failures, [])
     console.log('ok   native automatic delivery verified without Bot-owned session state')
@@ -175,17 +177,17 @@ try {
   await send(room.id, 'Explain volatility briefly')
   assert.ok(await blocks().filter({ hasText: 'Synthetic compact answer card.' }).count() > beforeGroupCards, 'direct human group answer gains an inline card automatically')
   console.log('ok   a direct human group answer receives automatic inline delivery')
-  await open(a)
-  await send(a.id, 'GenUI check panel')
-  await page.locator('.bt-account').first().click()
-  await page.getByText(/^(Switch to classic Agent mode|切换经典 Agent 模式)$/).click()
+  await openClassic()
+  await checkNativeAnswer()
+  const editor = page.locator('[role=textbox][contenteditable=true]:visible, textarea:visible').last()
+  await editor.fill('GenUI check panel')
+  await page.getByRole('button', { name: /^(Send message|发送消息)$/ }).click()
   await page.locator('[data-genui-panel]').waitFor({ timeout: 30_000 })
   const toggle = page.locator('[data-genui-panel] button[aria-expanded=false]').first()
   if (await toggle.isVisible()) await toggle.click()
   await page.locator('[data-genui-panel]').getByText('Native panel ready', { exact: true }).waitFor({ timeout: 30_000 })
   await page.screenshot({ path: join(home, 'genui-native-panel.png') })
   console.log('ok   upstream panel renders in classic Agent mode separately from Bot inline delivery')
-  await checkNativeAnswer()
   assert.deepEqual(failures, [])
   writeFileSync(join(home, 'genui-results.json'), JSON.stringify({ passed: true, errors: failures, checks: ['automatic-short-answer', 'bounded-correction', 'no-extra-call-for-visual', 'timeline', 'filter', 'sort', 'isolation', 'reload', 'action', 'mermaid', 'plot', 'coexistence', 'themes', 'mobile', 'group', 'group-action', 'group-reload', 'group-automatic-answer', 'native-panel', 'native-automatic-answer'] }, null, 2))
   }
