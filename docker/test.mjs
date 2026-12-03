@@ -54,6 +54,19 @@ function checkDataOwner(uid, gid) {
   `)
 }
 
+async function checkWeb(server, url, description) {
+  const probe = `
+    const response = await fetch(process.argv[1], { signal: AbortSignal.timeout(1_000) });
+    if (![200, 401].includes(response.status)) throw new Error('Unexpected HTTP status: ' + response.status);
+  `
+  const deadline = Date.now() + 45_000
+  while (Date.now() < deadline) {
+    if (docker(['exec', server, 'node', '--input-type=module', '-e', probe, url], { allowFailure: true }).status === 0) return
+    await setTimeout(300)
+  }
+  assert.fail(description)
+}
+
 try {
   for (const volume of [data, workspace]) {
     docker(['volume', 'create', volume])
@@ -101,20 +114,7 @@ try {
     'run', '--detach', '--rm', '--name', server, '--network', 'none', ...mounts(),
     '-e', 'PUID=1234', '-e', 'PGID=1235', '-e', 'DSH_TELEMETRY_DISABLED=1', image,
   ])
-  const probe = `
-    const response = await fetch('http://127.0.0.1:3080/');
-    if (![200, 401].includes(response.status)) throw new Error('Unexpected HTTP status: ' + response.status);
-  `
-  const deadline = Date.now() + 45_000
-  let ready = false
-  while (Date.now() < deadline) {
-    if (docker(['exec', server, 'node', '--input-type=module', '-e', probe], { allowFailure: true }).status === 0) {
-      ready = true
-      break
-    }
-    await setTimeout(300)
-  }
-  assert.ok(ready, 'web server must answer HTTP after ownership migration')
+  await checkWeb(server, 'http://127.0.0.1:3080/', 'web server must answer HTTP after ownership migration')
   const processOwner = docker(['exec', server, 'stat', '-c', '%u:%g', '/proc/1']).stdout.trim()
   assert.equal(processOwner, '1234:1235', 'web process must run under the new identity')
   const identity = docker(['exec', server, 'gosu', 'node', 'id']).stdout
@@ -125,6 +125,18 @@ try {
     test -w /data/profiles/web/package.json
   `])
   console.log('PASS: web startup and private data access under the new identity')
+
+  docker(['stop', server])
+  const bridge = `${name}-bridge`
+  containers.add(bridge)
+  docker([
+    'run', '--detach', '--rm', '--name', bridge, '--network', 'bridge', ...mounts(),
+    '-e', 'PUID=1234', '-e', 'PGID=1235', '-e', 'DSH_TELEMETRY_DISABLED=1', image,
+  ])
+  const address = docker(['inspect', '--format', '{{.NetworkSettings.Networks.bridge.IPAddress}}', bridge]).stdout.trim()
+  assert.match(address, /^\d+\.\d+\.\d+\.\d+$/u)
+  await checkWeb(bridge, `http://${address}:3080/`, 'web server must answer HTTP on the container bridge address')
+  console.log('PASS: default network binding on the container bridge')
 } finally {
   for (const container of containers) {
     docker(['rm', '--force', container], { allowFailure: true })
