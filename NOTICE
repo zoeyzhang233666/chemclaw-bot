@@ -386,3 +386,9 @@ Messaging app icons
   - Telegram (Telegram FZ-LLC): https://apps.apple.com/us/app/id686449807
   - Discord (Discord Inc.): https://apps.apple.com/us/app/id985746746
   - Slack (Slack Technologies): https://apps.apple.com/us/app/id618783545
+
+DS Bot automatic web fetch (https://github.com/Fei-Craft/DS-Bot/commit/eafb1caa20a3861c831c54733ba784d9d2138def)
+Apache License, Version 2.0, Copyright 2026 Fei2411 and the DS Bot contributors
+  ChemClaw adapts the HTTP-first selection and bounded ephemeral desktop sessions.
+
+ipaddr.js 2.5.0 (https://github.com/whitequark/ipaddr.js), MIT, Copyright 2011-2017 whitequark and contributors.

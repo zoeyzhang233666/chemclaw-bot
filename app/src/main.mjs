@@ -68,6 +68,7 @@ if (process.env.DS_BOT_SHELL_DATA) app.setPath('userData', process.env.DS_BOT_SH
 
 let mainWindow
 let host
+let pageFetch
 // The Host's loopback origin, which the window loads.
 let origin
 let hostStop
@@ -245,6 +246,8 @@ function handleHostFailure(error) {
 
 function stopHost() {
   stopping = true
+  void pageFetch?.then(bridge => bridge.close()).catch(() => {})
+  pageFetch = undefined
   hostStop ??= (host?.stop() ?? Promise.resolve()).catch((error) => { console.error(error) }).finally(() => { stopped = true })
   return hostStop
 }
@@ -322,6 +325,17 @@ async function start() {
     host = newHost()
     const activeHost = host
     host.onMessage(message => {
+      if (message?.type === 'chemclaw:web-fetch' || message?.type === 'chemclaw:web-fetch-cancel') {
+        if (stopping || browserSafeMode() || host !== activeHost) return
+        pageFetch ??= import('./web-fetch.mjs').then(({ createWebFetchBridge }) => createWebFetchBridge({ BrowserWindow, session }))
+          .catch(error => { pageFetch = undefined; throw error })
+        void pageFetch.then(bridge => {
+          if (!stopping && host === activeHost) bridge.handle(message, payload => activeHost.send(payload))
+        }).catch(() => activeHost.send({
+          type: 'chemclaw:web-fetch-result', id: message.id, error: 'Isolated browser is unavailable',
+        }))
+        return
+      }
       if (message?.type === 'chemclaw:github-proxies' && typeof message.id === 'string') {
         const resolve = async url => {
           try { return await session.defaultSession.resolveProxy(url) } catch { return undefined }

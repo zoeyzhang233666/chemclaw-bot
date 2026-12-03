@@ -29,6 +29,8 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./web-search": "./web-search.js",
+    "./web-fetch": "./web-fetch.js",
+    "./web-fetch-network": "./src/shared/web-fetch-network.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -39,6 +41,7 @@
     "src/shared/",
     "client.js",
     "web-search.js",
+    "web-fetch.js",
     "cordis.patch.yml",
     "skills/",
     "runtime/",
@@ -97,6 +100,7 @@
     "echarts": "6.0.0",
     "exceljs": "4.4.0",
     "fflate": "0.8.2",
+    "ipaddr.js": "2.5.0",
     "lightweight-charts": "5.0.9",
     "pdf-lib": "1.17.1",
     "playwright-core": "1.61.1",
