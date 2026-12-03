@@ -216,7 +216,12 @@ jobs:
           }
           $deadline = (Get-Date).AddSeconds(240)
           while ((Installed-Version) -ne $env:NEXT_VERSION -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
-          if ((Installed-Version) -ne $env:NEXT_VERSION) { throw "The installed version is $(Installed-Version), not $env:NEXT_VERSION" }
+          if ((Installed-Version) -ne $env:NEXT_VERSION) {
+            if (Test-Path $exe) { Write-Host "Executable version: $((Get-Item $exe).VersionInfo.ProductVersion)" }
+            Get-Process -Name 'ChemClaw*', 'old-uninstaller*' -ErrorAction SilentlyContinue |
+              Select-Object ProcessName, Id, CPU, StartTime | Format-Table | Out-Host
+            throw "The installed version is $(Installed-Version), not $env:NEXT_VERSION"
+          }
           while ((Get-Process | Where-Object { $_.Path -like '*chemclaw-updater*' }) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
           node scripts/check-packed.mjs $exe
           if ($LASTEXITCODE -ne 0) { throw 'The updated app failed its check' }

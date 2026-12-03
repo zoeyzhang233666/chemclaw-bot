@@ -16,7 +16,7 @@ export function officeKitResolveHook(resources) {
   const target = pathToFileURL(officeKitPhysicalEntry(resources)).href
   return (specifier, context, nextResolve) => {
     if (specifier === '@deepseek-ai/libreoffice-kit'
-      && /(?:^|[/\\])@deepseek-ai[/\\]dsh-office-to-pdf(?:[/\\]|$)/u.test(context.parentURL || '')) {
+      && /(?:^|[/\\])@deepseek-ai[/\\]dsh-office-(?:kit|to-pdf)(?:[/\\]|$)/u.test(context.parentURL || '')) {
       return { url: target, shortCircuit: true }
     }
     return nextResolve(specifier, context)

@@ -10,6 +10,8 @@ files:
   - assets/**
   # beforePack creates these after npm installed the plugin; npm's files list no longer filters them.
   - "!node_modules/chemclaw-bot/runtime/.build-tools/**"
+  # The standalone converter owns the platform engine and WASM fallback in resources.
+  - "!node_modules/@deepseek-ai/libreoffice-kit-*{,/**/*}"
   # Domain skills retain their scripts, templates and canonical examples. The Chinese-named
   # 例子/ directories only contain duplicated generated HTML/XLSX demonstrations (~88 MiB in source).
   # No built-in SKILL.md references these mirrors; keep them in Git, not in installed apps.
@@ -18,10 +20,6 @@ files:
 asarUnpack:
   - node_modules/pnpm/**
   - node_modules/@deepseek-ai/libreoffice-kit/**
-  # The Office-to-PDF Host uses the same native engine through Electron/asar.
-  - node_modules/@deepseek-ai/libreoffice-kit-win32-*/**
-  - node_modules/@deepseek-ai/libreoffice-kit-darwin-*/**
-  - node_modules/@deepseek-ai/libreoffice-kit-wasm/**
   - node_modules/chemclaw-bot/office.js
   # Keep versioned libvips libraries beside the native sharp module.
   - node_modules/@img/sharp*/**

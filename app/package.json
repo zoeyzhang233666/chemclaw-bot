@@ -65,7 +65,7 @@
     "yaml": "2.9.1",
     "@deepseek-ai/dsh-skill-office": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tool-workspace-dependencies": "0.2.2-rc.5",
-    "@deepseek-ai/libreoffice-kit": "0.1.5",
+    "@deepseek-ai/libreoffice-kit": "0.2.3",
     "@deepseek-ai/cordis-plugin-include": "1.1.0",
     "@deepseek-ai/dsh-computer-use": "0.2.2-rc.5",
     "@deepseek-ai/dsh-cua": "0.2.2-rc.5",
