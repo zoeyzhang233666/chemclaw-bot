@@ -25,6 +25,7 @@ const RETRY_MAX_MS = 30_000
 const SEND_ATTEMPTS = 4
 const TYPING_MS = 4_000
 const CONSUMED_REQUESTS_KEEP = 200
+const WEIXIN_REQUESTS_KEEP = 200
 const RECEIVED_MESSAGES_KEEP = 512
 const NUMBERS = /^\s*\d+(\s+\d+)*\s*$/
 // A quoted reply is answered with the message it quotes: the last messages sent
@@ -42,6 +43,8 @@ const SENT_ID_LEN = 100
 const SENT_STORE_LIMIT = 200_000
 
 const secretField = key => key.replace(/[A-Z]/g, char => `_${char}`).toUpperCase()
+
+class WeixinRouteSaveError extends Error {}
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -411,13 +414,16 @@ export function install(rt) {
   // An IM message starts a turn carrying the request it came in on; every other way a
   // turn starts — the Web UI, a peer Bot's message, a scheduled task, work picked up
   // after a restart — has no IM origin, and its replies, views and cards stay in the app.
-  // Nothing is persisted: after a restart there is no origin, so nothing goes out. A
-  // Bot's origin lives until its turn ends, a conflicting IM source joins it, or a
-  // background result with no known owner enters it. A group's own Session ends its
+  // Live origins are never persisted. Only WeChat's queued request identity and route
+  // are saved before enqueueing, so a restored user prompt can claim its original chat
+  // after restart if the pairing, binding and Session still match. A Bot's origin
+  // lives until its turn ends, a conflicting IM source joins it, or a background
+  // result with no known owner enters it. A group's own Session ends its
   // relay turn at once while its members keep working, so its origin lives until a
   // new round starts in the group or the user is unpaired. A request lives until its
   // message is admitted, however long it waits in the queue behind a busy Bot.
   const paired = (conn, senderId) => (conn.paired ?? []).some(entry => entry.id === senderId)
+  const samePairing = (conn, senderId, at) => (conn.paired ?? []).some(peer => peer.id === senderId && peer.at === at)
   // Session id → the chat its running turn came from.
   const origins = new Map()
   const mixed = new Set()
@@ -436,14 +442,15 @@ export function install(rt) {
   const requests = new Map()
   const consumedRequests = new Set()
   const withheldOrigins = new Map()
-  const claimOrigin = (sessionId, connId, chatKey, senderId, binding, replyTo) => {
+  const claimOrigin = (sessionId, connId, chatKey, senderId, binding, replyTo, saved) => {
     if (sessionId === undefined || connId === undefined) return
     if (mixed.has(sessionId)) {
       if (!withheldOrigins.has(sessionId)) withheldOrigins.set(sessionId, false)
       return
     }
     const previous = origins.get(sessionId)
-    if (previous !== undefined && (previous.connId !== connId || previous.chatKey !== chatKey || previous.senderId !== senderId)) {
+    if (previous !== undefined && (previous.connId !== connId || previous.chatKey !== chatKey || previous.senderId !== senderId
+        || (saved && previous.delivery.receipt && previous.delivery.pairedAt !== saved.pairedAt))) {
       dropOrigin(sessionId)
       return
     }
@@ -453,6 +460,12 @@ export function install(rt) {
       bound = conn === undefined ? undefined : bindingOf(conn, chatKey)
     }
     const delivery = previous?.delivery ?? { replies: new Map(), attachments: new Set() }
+    if (saved) {
+      delivery.pairedAt = saved.pairedAt
+      delivery.receipt = delivery.receipt === undefined
+        ? saved.receipt
+        : Promise.all([delivery.receipt, saved.receipt]).then(results => results.every(Boolean))
+    }
     origins.set(sessionId, { connId, chatKey, senderId, binding: bound, delivery, replyTo: replyTo ?? previous?.replyTo, at: Date.now() })
   }
   const dropOrigin = (sessionId) => {
@@ -486,6 +499,7 @@ export function install(rt) {
     const conn = Object.values(connections()).find(item => item.id === entry.connId)
     if (conn === undefined || !runners.has(conn.id)) return undefined
     if (entry.senderId !== undefined && !paired(conn, entry.senderId)) return undefined
+    if (entry.delivery.receipt && !samePairing(conn, entry.senderId, entry.delivery.pairedAt)) return undefined
     const chat = conn.chats?.[entry.chatKey]
     if (chat === undefined) return undefined
     // The chat may have been unbound or pointed at another Bot or group while the work
@@ -497,6 +511,39 @@ export function install(rt) {
     // The binding is captured when the message arrives, not when it is admitted: a chat
     // rebound while the message waits in the queue still answers the target that asked.
     requests.set(requestId, { connId: conn.id, chatKey, senderId, binding, replyTo, at: Date.now() })
+  }
+  // DSH can restore an accepted WeChat prompt after this process restarts. Commit
+  // just its origin metadata, never the message text, *before* sending the prompt.
+  const rememberWeixinRequest = async (conn, requestId, chatKey, senderId, binding, pairedAt, replyTo) => {
+    const previous = conn.weixinRequests
+    const recent = { ...previous, [requestId]: {
+      chatKey, senderId, binding, pairedAt,
+      ...(replyTo === undefined ? {} : { replyTo }),
+    } }
+    const ids = Object.keys(recent)
+    for (let i = 0; i < ids.length - WEIXIN_REQUESTS_KEEP; i += 1) delete recent[ids[i]]
+    conn.weixinRequests = recent
+    try {
+      await rt.save({ required: true })
+    } catch (error) {
+      if (conn.weixinRequests === recent) {
+        if (previous === undefined) delete conn.weixinRequests
+        else conn.weixinRequests = previous
+      } else if (conn.weixinRequests?.[requestId] === recent[requestId]) {
+        delete conn.weixinRequests[requestId]
+      }
+      throw new WeixinRouteSaveError('WeChat route could not be saved before enqueueing', { cause: error })
+    }
+  }
+  const consumeWeixinRequest = async (entry, sessionId) => {
+    entry.consumedOn = sessionId
+    try {
+      await rt.save({ required: true })
+      return true
+    } catch (error) {
+      rt.warn('chemclaw-bot: WeChat reply withheld because its receipt could not be saved: %s', error)
+      return false
+    }
   }
   // The Session a Bot writes into now, for a card that carries no Session of its own.
   const chatOfBot = botId => rt.botOf(botId) === undefined ? undefined : rt.chatOf(botId)
@@ -561,10 +608,25 @@ export function install(rt) {
           continue
         }
         const job = queue.jobs[0]
-        if (job.origin && (job.origin.delivery?.revoked || !originStillValid(conn.id, chatKey, runner, job.origin.senderId, job.origin.binding))) {
-          queue.jobs.shift()
-          await Promise.resolve(job.onDrop?.()).catch(() => {})
-          continue
+        if (job.origin) {
+          const { senderId, binding, delivery } = job.origin
+          let committed = true
+          let receipt = delivery?.receipt
+          while (receipt !== undefined) {
+            committed = await receipt
+            if (!committed || receipt === delivery.receipt) break
+            receipt = delivery.receipt
+          }
+          // A stopped runner may have transferred or dropped this job while the
+          // persistence barrier was pending.
+          if (runner.stopped || queue.jobs[0] !== job || rt.readOnly() !== undefined) continue
+          const liveConn = originStillValid(conn.id, chatKey, runner, senderId, binding)
+          if (!committed || delivery?.revoked || !liveConn
+              || (delivery?.receipt && !samePairing(liveConn, senderId, delivery.pairedAt))) {
+            queue.jobs.shift()
+            await Promise.resolve(job.onDrop?.()).catch(() => {})
+            continue
+          }
         }
         queue.sending = true
         let sent
@@ -696,7 +758,7 @@ export function install(rt) {
   const sendTo = (conn, chatKey, chat, body, buttons, after) => enqueueAfterStage(conn, chatKey, { chat, text: body, buttons, after })
   const originStillValid = (connId, chatKey, runner, senderId, binding) => {
     const liveConn = fresh(connId)
-    if (stopped || liveConn === undefined || runners.get(connId) !== runner || runner?.stopped) return undefined
+    if (stopped || liveConn === undefined || liveConn.enabled === false || runners.get(connId) !== runner || runner?.stopped) return undefined
     if (senderId !== undefined && !paired(liveConn, senderId)) return undefined
     if (liveConn.chats?.[chatKey] === undefined) return undefined
     if (binding !== undefined && bindingOf(liveConn, chatKey) !== binding) return undefined
@@ -883,6 +945,28 @@ export function install(rt) {
     if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined) return target
     return undefined
   }
+  const weixinRequestOf = (source, sessionId) => {
+    const rpcId = source?.rpcId
+    if (typeof rpcId !== 'string' || !rpcId.startsWith('im:weixin:')
+        || source.kind !== 'user' || source.principal !== undefined) return undefined
+    for (const conn of Object.values(connections())) {
+      if (conn.platform !== 'weixin' || conn.enabled === false) continue
+      const entry = rt.own(conn.weixinRequests, rpcId)
+      if (entry?.binding === undefined || bindingOf(conn, entry.chatKey) !== entry.binding) continue
+      if (!samePairing(conn, entry.senderId, entry.pairedAt)) continue
+      const chat = conn.chats?.[entry.chatKey]
+      if (chat === undefined) continue
+      const target = resolveTarget(conn, chat)
+      if (target === undefined) continue
+      const targetSession = target.botId !== undefined
+        ? chatOfBot(target.botId)
+        : (rt.roomOf(target.roomId)?.sessionId ?? target.roomId)
+      if (targetSession === sessionId && (entry.consumedOn === undefined || entry.consumedOn === sessionId)) {
+        return { conn, entry }
+      }
+    }
+    return undefined
+  }
 
   // One card this chat was sent and has not answered yet. A button names its own
   // card, so it must never fall through to a newer card of the same kind.
@@ -1022,6 +1106,7 @@ export function install(rt) {
     }
     const sessionId = target.botId ?? target.roomId
     const binding = bindingOf(conn, msg.chat.key)
+    const pairedAt = conn.paired?.find(peer => peer.id === msg.sender.id)?.at
     // Upload receipts belong to the session that actually takes the message.
     const uploadTo = target.botId !== undefined
       ? rt.chatOf(target.botId)
@@ -1033,8 +1118,25 @@ export function install(rt) {
     const said = quoted === undefined ? body : composeQuoted(body, quoted)
     if (said !== '') content.push({ type: 'text', text: said })
     for (const image of msg.images ?? []) content.push({ type: 'image', mediaType: image.mediaType, data: image.data })
+    const files = msg.files ?? []
+    if (content.length === 0 && files.length === 0) return
+    const requestId = `im:${conn.platform}:${randomUUID()}`
+    const replyTo = conn.platform === 'qq' ? msg.messageId : msg.replyTo
+    const currentConnection = () => {
+      const live = connections()[conn.id]
+      if (live === undefined || live.enabled === false || binding === undefined
+          || bindingOf(live, msg.chat.key) !== binding || rt.readOnly() !== undefined) return
+      if (conn.platform === 'weixin' ? samePairing(live, msg.sender.id, pairedAt) : paired(live, msg.sender.id)) return live
+    }
+    // Save before importing attachments so a route retry has no upload side effects.
+    if (conn.platform === 'weixin') {
+      const current = currentConnection()
+      if (current === undefined) return
+      await rememberWeixinRequest(current, requestId, msg.chat.key, msg.sender.id, binding, pairedAt, replyTo)
+      if (currentConnection() === undefined) return
+    }
     const env = await envFor(conn)
-    for (const file of msg.files ?? []) {
+    for (const file of files) {
       try {
         const receiptId = await env.uploadFile(uploadTo, file)
         content.push({ type: 'file', receiptId })
@@ -1042,13 +1144,12 @@ export function install(rt) {
         await sendText(conn, msg.chat, text('noFile'))
       }
     }
-    const current = connections()[conn.id]
-    if (content.length === 0 || current === undefined || current.enabled === false || !paired(current, msg.sender.id)
-        || binding === undefined || bindingOf(current, msg.chat.key) !== binding || rt.readOnly() !== undefined) return
-    const requestId = `im:${conn.platform}:${randomUUID()}`
+    const current = currentConnection()
+    if (content.length === 0 || current === undefined) return
     // The turn this starts belongs to this chat: its replies go back here and nowhere else.
-    const replyTo = conn.platform === 'qq' ? msg.messageId : msg.replyTo
-    rememberRequest(requestId, current, msg.chat.key, msg.sender.id, binding, replyTo)
+    if (current.platform !== 'weixin') {
+      rememberRequest(requestId, current, msg.chat.key, msg.sender.id, binding, replyTo)
+    }
     try {
       await rt.sendUser({ sessionId, content, requestId })
     } catch (error) {
@@ -1110,11 +1211,12 @@ export function install(rt) {
     // Reserve pending chats synchronously before enqueueing so concurrent diffs cannot double-send.
     for (const { chatKey } of pending) entries.push({ chatKey, messageId: undefined, text: body })
     scheduleWrite(conn.id)
-    for (const { chatKey, chat } of pending) {
+    for (const { chatKey, chat, senderId, binding, delivery } of pending) {
       enqueueAfterStage(conn, chatKey, {
         chat: { key: chatKey, kind: chat.kind, title: chat.title },
         text: body,
         buttons,
+        ...(delivery?.receipt ? { origin: { senderId, binding, delivery } } : {}),
         after: (sent) => { void markCard(conn.id, cardKey, chatKey, sent?.messageId, body) },
         onDrop: () => unmarkCard(conn.id, cardKey, chatKey),
       })
@@ -1137,7 +1239,7 @@ export function install(rt) {
         const origin = originOf(sessionId)
         if (origin === undefined || origin.conn.id !== conn.id) continue
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.question(question) : undefined
-        await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.question(bot.name, question), buttons)
+        await sendCard(conn, cardKey, [origin], cardText.question(bot.name, question), buttons)
       }
       // Approvals: one card per open approval id, resent to chats whose earlier send dropped.
       for (const entry of rt.approvalsView?.() ?? []) {
@@ -1146,9 +1248,8 @@ export function install(rt) {
         if (!entry.answerable) continue
         const origin = originOf(entry.roomId)
         if (origin === undefined || origin.conn.id !== conn.id) continue
-        const targets = [{ chatKey: origin.chatKey, chat: origin.chat }]
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.approval(entry.id) : undefined
-        await sendCard(conn, cardKey, targets, cardText.approval(bot?.name ?? '?', entry), buttons)
+        await sendCard(conn, cardKey, [origin], cardText.approval(bot?.name ?? '?', entry), buttons)
       }
       // Secret requests: text only — the key is typed in ChemClaw on the computer.
       for (const [botId, list] of Object.entries(state.secretRequests ?? {})) {
@@ -1159,7 +1260,7 @@ export function install(rt) {
           if (request.status !== 'pending') continue
           const origin = originOf(chatOfBot(botId))
           if (origin === undefined || origin.conn.id !== conn.id) continue
-          await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], text('secretAsk', { bot: bot.name, name: request.name }))
+          await sendCard(conn, cardKey, [origin], text('secretAsk', { bot: bot.name, name: request.name }))
         }
       }
       // Views awaiting a reply: text form only.
@@ -1171,7 +1272,7 @@ export function install(rt) {
         const origin = originOf(sessionId)
         if (origin === undefined || origin.conn.id !== conn.id) continue
         const form = viewCardText({ title: view.title, view: view.view })
-        await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], `${text('viewShow', { bot: bot.name })}${form !== '' ? `\n${form}` : view.title ? `\n${view.title}` : ''}`)
+        await sendCard(conn, cardKey, [origin], `${text('viewShow', { bot: bot.name })}${form !== '' ? `\n${form}` : view.title ? `\n${view.title}` : ''}`)
       }
     }
   }
@@ -1304,6 +1405,8 @@ export function install(rt) {
             }
           } catch (error) {
             rt.warn('chemclaw-bot: im message failed: %s', rt.redactSecrets(reasonOf(error)))
+            // Only a failure before the DSH enqueue is safe for the adapter to retry.
+            if (error instanceof WeixinRouteSaveError) return false
           } finally {
             if (key !== undefined) receipts.receiving.delete(key)
           }
@@ -1703,12 +1806,13 @@ export function install(rt) {
       const rpcId = source?.rpcId
       if (typeof rpcId === 'string' && rpcId.startsWith('im:')) {
         if (consumedRequests.has(rpcId)) return
+        const savedRequest = weixinRequestOf(source, id)
+        // A restored DSH prompt must not reclaim a consumed route twice.
+        if (savedRequest?.entry.consumedOn !== undefined) return
         const asked = requests.get(rpcId)
         requests.delete(rpcId)
-        if (asked === undefined) dropOrigin(id)
+        if (savedRequest === undefined && asked === undefined) dropOrigin(id)
         else {
-          consumedRequests.add(rpcId)
-          if (consumedRequests.size > CONSUMED_REQUESTS_KEEP) consumedRequests.delete(consumedRequests.values().next().value)
           if (Number.isInteger(event.seq)) {
             const recent = imVia.get(id) ?? {}
             recent[event.seq] = rpcId.split(':')[1]
@@ -1716,7 +1820,17 @@ export function install(rt) {
             if (seqs.length > 200) delete recent[seqs[0]]
             imVia.set(id, recent)
           }
-          claimOrigin(id, asked.connId, asked.chatKey, asked.senderId, asked.binding, asked.replyTo)
+          if (savedRequest !== undefined) {
+            const { conn, entry } = savedRequest
+            claimOrigin(id, conn.id, entry.chatKey, entry.senderId, entry.binding, entry.replyTo, {
+              pairedAt: entry.pairedAt,
+              receipt: consumeWeixinRequest(entry, id),
+            })
+          } else {
+            consumedRequests.add(rpcId)
+            if (consumedRequests.size > CONSUMED_REQUESTS_KEEP) consumedRequests.delete(consumedRequests.values().next().value)
+            claimOrigin(id, asked.connId, asked.chatKey, asked.senderId, asked.binding, asked.replyTo)
+          }
         }
       } else if ([SOURCE_KIND, REPLY_KIND, 'user', 'schedule', 'tool-jobs', 'subagent-settled'].includes(source?.kind)) {
         dropOrigin(id)
