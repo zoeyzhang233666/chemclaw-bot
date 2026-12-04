@@ -118,7 +118,7 @@ const path = require('node:path');
   const loader = await import(pathToFileURL(path.join(process.argv[1], 'src', 'office-kit-loader.mjs')).href);
   const physical = loader.officeKitResolveHook(path.dirname(process.argv[1]))(
     '@deepseek-ai/libreoffice-kit',
-    { parentURL: pathToFileURL(path.join(process.argv[1], 'node_modules', '@deepseek-ai', 'dsh-office-to-pdf', 'lib', 'index.js')).href },
+    { parentURL: pathToFileURL(path.join(process.argv[1], 'node_modules', '@deepseek-ai', 'dsh-office-kit', 'lib', 'index.js')).href },
     () => { throw Error('DSH provider did not use the physical kit'); }
   );
   const kit = await import(physical.url);
@@ -140,6 +140,7 @@ const path = require('node:path');
       }
       const hostPdf = readFileSync(join(work, 'host-preview.pdf'))
       assert.ok(hostPdf.length > 1000 && hostPdf.subarray(0, 5).toString() === '%PDF-', 'The packaged Host did not render a PDF')
+      assert.match(embedded.stdout, /PACKED_HOST_OFFICE_OK native\b/u, 'The packaged Windows Host must use the native Office engine')
       console.log(String(embedded.stdout).trim())
     }
     for (const file of ['test.docx', 'test.pptx', 'test.xlsx']) {

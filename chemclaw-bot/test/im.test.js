@@ -12,7 +12,7 @@ import { adapters } from '../src/host/im/platforms/index.js'
 // messages, actions and statuses. `fail` makes send throw once per call queued.
 // `quote` says the platform hands back quoted replies, so the host keeps what it
 // sent; it is off by default, like most platforms.
-const fakeAdapter = ({ buttons = true, quote = false, sendImage, sendFile } = {}) => {
+const fakeAdapter = ({ buttons = true, quote = false, onSend, sendImage, sendFile } = {}) => {
   const sent = []
   const edited = []
   const typed = []
@@ -44,6 +44,7 @@ const fakeAdapter = ({ buttons = true, quote = false, sendImage, sendFile } = {}
           jobs.push(body)
           const next = fails.shift()
           if (next !== undefined) throw next
+          onSend?.()
           return { messageId }
         },
         edit: async (chat, messageId, body) => { edited.push({ chat, messageId, ...body }) },
@@ -677,7 +678,7 @@ test('reply origin: the turn ending stops later output from going out', async (t
 })
 
 
-test('WeChat queued reply origin survives restart only for matching pairing, target and Session', async (t) => {
+test('WeChat queued reply origin survives restart only for matching pairing, target and Session', { timeout: 8000 }, async (t) => {
   const opts = { platform: 'weixin' }
   const first = await start({ ...opts, seed: weixinTeam() })
   let current = first
@@ -712,7 +713,8 @@ test('WeChat queued reply origin survives restart only for matching pairing, tar
   assert.equal(JSON.stringify(journal).includes('queued for after restart'), false, 'never persist IM message text')
   await first.close()
 
-  const restarted = current = await start({ ...opts, home: first.home })
+  const delivery = Promise.withResolvers()
+  const restarted = current = await start({ ...opts, home: first.home, adapter: fakeAdapter({ onSend: delivery.resolve }) })
   await restarted.rt.imEndpoint('im-retry', { id: 'im_wx' })
   restarted.emitEvent('a', 'turn/start', {})
   admit(restarted, finished)
@@ -728,7 +730,7 @@ test('WeChat queued reply origin survives restart only for matching pairing, tar
   admit(restarted, queued)
   admit(restarted, finished)
   reply(restarted, 'reply after restart')
-  await restarted.flush()
+  await delivery.promise
   assert.deepEqual(restarted.fake.sent.map(entry => [entry.chat.key, entry.text]), [['u1', 'reply after restart']])
 
   // Non-IM work in a turn still invalidates its destination.
@@ -737,9 +739,8 @@ test('WeChat queued reply origin survives restart only for matching pairing, tar
   admit(restarted, secondQueued)
   restarted.emitEvent('a', 'user/message', { source: { kind: 'tool-jobs', form: 'notice' } })
   reply(restarted, 'background result must stay private')
-  await restarted.flush()
-  assert.equal(restarted.fake.sent.length, 1)
   await restarted.rt.save({ required: true })
+  assert.equal(restarted.fake.sent.length, 1)
 
   // Re-pairing the same user ID cannot revive a request from the old pairing.
   await restarted.rt.imEndpoint('im-unpair', { id: 'im_wx', senderId: 'u1' })

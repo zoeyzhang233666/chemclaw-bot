@@ -10,9 +10,11 @@ test('redirect only DSH official Office provider imports to the physically unpac
   const resources = join(tmpdir(), 'chemclaw-resources-stub')
   const resolver = officeKitResolveHook(resources)
   const parent = 'file:///C:/ChemClaw/resources/app.asar/node_modules/@deepseek-ai/dsh-office-to-pdf/lib/index.js'
-  const result = resolver('@deepseek-ai/libreoffice-kit', { parentURL: parent }, () => { throw new Error('the DSH provider must be intercepted') })
-  assert.equal(result.url, pathToFileURL(officeKitPhysicalEntry(resources)).href)
-  assert.equal(result.shortCircuit, true)
+  for (const provider of [parent, parent.replace('dsh-office-to-pdf', 'dsh-office-kit')]) {
+    const result = resolver('@deepseek-ai/libreoffice-kit', { parentURL: provider }, () => { throw new Error('the DSH provider must be intercepted') })
+    assert.equal(result.url, pathToFileURL(officeKitPhysicalEntry(resources)).href)
+    assert.equal(result.shortCircuit, true)
+  }
   const original = { url: 'file:///original/kit.js' }
   const fallback = () => original
   assert.equal(resolver('@deepseek-ai/libreoffice-kit', { parentURL: 'file:///plugins/other.js' }, fallback), original)

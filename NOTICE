@@ -311,6 +311,10 @@ Apache License, Version 2.0, Copyright 2026 Fei2411 and the DS Bot contributors
   The app integrates the port with ChemClaw's settings, team state and group
   relay. Its upstream third-party notices follow.
 
+DS Bot Docker bind address (https://github.com/Fei-Craft/DS-Bot/commit/eafb1caa20a3861c831c54733ba784d9d2138def)
+Apache License, Version 2.0, Copyright 2026 Fei2411 and the DS Bot contributors
+  docker/entrypoint.sh adapts the upstream concrete-address selection for DSH 0.2.2.
+
 dsh-im (https://github.com/xmanrui/dsh-im)
 MIT License, Copyright (c) 2026 xmanrui
 
