@@ -476,6 +476,16 @@ export function install(rt) {
     const entry = liveOf(id)
     if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
     switch (event.type) {
+      case 'llm/retry': {
+        const { turn, failure } = event.data ?? {}
+        // The pinned DSH records this before the actual backoff. Yield only this
+        // group request, not other waiters on a busy or recently switched Session.
+        if (entry.turn !== undefined && turn === entry.turn && entry.info?.role === 'room'
+          && (failure?.status === 429 || ['HTTP_429', 'RATE_LIMIT'].includes(failure?.code))) {
+          rt.yieldRoomProviderRetry?.(id, entry.info.exchangeId)
+        }
+        break
+      }
       case 'tool/call': {
         const name = String(event.data?.name ?? '')
         startCall(id, entry, event.data?.callId, name, String(event.data?.arguments ?? ''))

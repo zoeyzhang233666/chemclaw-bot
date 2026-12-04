@@ -519,13 +519,25 @@ export function install(rt) {
         timer = setTimeout(() => finish({ missed: true }), ROOM_REPLY_TIMEOUT_MS)
       }
       const work = () => { grace ??= setTimeout(() => finish({ working: true }), ROOM_WORK_GRACE_MS) }
+      const retry = () => {
+        const speaking = round.slots.findIndex(slot => slot.id === member.id && slot.status === 'speaking')
+        if (speaking < 0) return
+        const hasSiblingResult = round.replies.some(reply => reply.kind === undefined && reply.botId !== member.id)
+        const hasEligibleSibling = round.slots.slice(speaking + 1).some(slot =>
+          slot.id !== member.id && slot.status === 'waiting' && room.members.includes(slot.id)
+          && (slot.origin !== 'bot' || (room.relays ?? 0) < relayLimit(room)))
+        // A provider backoff must not delay a sibling's turn or an available report.
+        // Keep a lone speaker attached to its round so its result is still reported
+        // normally. DSH owns the retry; the existing late-reply path owns the result.
+        if (hasSiblingResult || hasEligibleSibling) finish({ working: true })
+      }
       const say = (raw) => {
         const step = stripOwnName(member.name, raw)
         if (isPass(step)) return
         return queuedReplies.enqueue(step)
       }
       touch()
-      rt.roomWaiters.set(exchangeId, { sessionId, botId: member.id, roomId: room.id, resolve: finish, fail: failure => finish({ failure }), touch, work, say, approval: () => finish({ approval: true }) })
+      rt.roomWaiters.set(exchangeId, { sessionId, botId: member.id, roomId: room.id, resolve: finish, fail: failure => finish({ failure }), touch, work, retry, say, approval: () => finish({ approval: true }) })
       signal.addEventListener('abort', () => finish(null), { once: true })
     })
     try {
@@ -576,6 +588,14 @@ export function install(rt) {
     return waiters.length > 0
   }
   rt.yieldRoomTurn = (sessionId) => { for (const waiter of waitersOf(sessionId)) waiter.approval() }
+  rt.yieldRoomProviderRetry = (sessionId, exchangeId) => {
+    const waiter = rt.roomWaiters.get(exchangeId)
+    const owner = rt.groupOwners.get(sessionId)
+    if (!owner || !waiter || waiter.botId !== owner.botId || waiter.roomId !== owner.roomId) return
+    // Context rollover carries the exchange to the room's new current Session.
+    // Its former Session may remain indexed for history and emit late events.
+    if (rt.roomOf(owner.roomId)?.sessions?.[owner.botId] === sessionId) waiter.retry()
+  }
   // The team's own tools are quick; any other tool is the start of work.
   const QUICK_TOOLS = new Set(TEAM_TOOLS)
   rt.workRoomTurn = (sessionId, tool) => {

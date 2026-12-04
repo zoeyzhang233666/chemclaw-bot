@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as realDelay } from 'node:timers/promises'
-import { apply } from './legacy-runtime.js'
+import { createRuntime } from './legacy-runtime.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { GROUP_LINE_READ, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, TEXT_KEPT } from '../src/host/constants.js'
 
@@ -63,7 +63,7 @@ async function start(t, room, services, extraRooms) {
   let route
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
-  apply(ctx, { home })
+  const rt = createRuntime(ctx, { home })
   t.after(async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -113,7 +113,7 @@ async function start(t, room, services, extraRooms) {
     return { content: post.content, source: post.source }
   }
   await tool('list_bots', {}, 'a')
-  return { home, ctx, agentOf, emit, tool, call, begin, finish, round, say, takePost }
+  return { home, ctx, rt, agentOf, emit, tool, call, begin, finish, round, say, takePost }
 }
 
 const settle = async (check) => {
@@ -1582,4 +1582,69 @@ test('a late completed answer carries its chart into the next relay once', async
   const second = host.round('late-delivery', post)
   await settle(() => second() !== undefined)
   assert.equal(second().replies.filter(row => row.kind === 'view').length, 1)
+})
+
+test('an expert waiting on a scheduled 429 retry does not block sibling replies or the group report', async (t) => {
+  const host = await start(t)
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer @Tester Review the document', report_back: true }, 'a')
+  assert.match(posted, /posted|replies/i)
+  const done = host.round('retry-with-sibling', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const failure = { code: 'RATE_LIMIT', status: 429, message: 'retry later' }
+  host.emit('gb', 'llm/retry', { turn: 99, step: 1, delayMs: 60_000, failure })
+  assert.equal(host.agentOf('gc').calls.length, 0, 'a retry for a stale turn cannot yield this speaker')
+  // During rollover both Sessions can temporarily still be registered as the
+  // same expert. An old event cannot settle the current exchange's waiter.
+  host.rt.groupOwners.set('archived-gb', { botId: 'b', roomId: 'r1' })
+  host.rt.yieldRoomProviderRetry('archived-gb', message.source.exchangeId)
+  assert.ok(host.rt.roomWaiters.has(message.source.exchangeId), 'an old Session cannot yield the current waiter')
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, delayMs: 60_000, failure })
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  assert.equal(host.agentOf('gb').calls.length, 1, 'the group must not dispatch a duplicate retry')
+  host.begin('gc'); host.finish('gc', 'Review is complete.')
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  assert.deepEqual(kinds(done()), [['working', 'Writer'], ['message', 'Tester']])
+  const report = host.agentOf('a').calls[0]
+  assert.equal(report.source.role, 'report')
+  assert.match(text(report), /Tester: Review is complete\./)
+  assert.match(text(report), /Still working on it: Writer\./)
+  host.emit('gb', 'llm/retry-started', { turn: 1, step: 1 })
+  host.finish('gb', 'Writer finished after retry.')
+  await settle(() => host.agentOf('r1').calls.some(item => /Writer finished after retry/.test(text(item))))
+  assert.equal(host.agentOf('a').calls.length, 1, 'late output remains in the group rather than reporting twice')
+  assert.equal(message.source.roomId, 'r1')
+})
+
+test('a scheduled 429 retry keeps the only requested expert attached to its report', async (t) => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer Review the document', report_back: true }, 'a')
+  const done = host.round('retry-without-sibling', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, failure: { code: 'HTTP_429' }, delayMs: 60_000 })
+  await realDelay(20)
+  assert.equal(done(), undefined)
+  assert.deepEqual(host.agentOf('a').calls, [])
+  assert.deepEqual(host.agentOf('gc').calls, [])
+  host.finish('gb', 'Writer finished after retry.')
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  assert.deepEqual(kinds(done()), [['message', 'Writer']])
+  assert.match(text(host.agentOf('a').calls[0]), /Writer: Writer finished after retry\./)
+  assert.deepEqual(host.agentOf('r1').calls, [])
+})
+
+test('a last expert scheduled for retry does not delay a sibling result already committed', async (t) => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer @Tester Review the document', report_back: true }, 'a')
+  const done = host.round('retry-after-sibling', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb'); host.finish('gb', 'Writer has completed the review.')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc')
+  host.emit('gc', 'llm/retry', { turn: 1, step: 1, delayMs: 60_000, failure: { status: 429 } })
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  assert.deepEqual(kinds(done()), [['message', 'Writer'], ['working', 'Tester']])
+  assert.match(text(host.agentOf('a').calls[0]), /Writer: Writer has completed the review\./)
+  assert.equal(host.agentOf('gc').calls.length, 1)
 })
