@@ -15,6 +15,10 @@ runInNewContext(bundle.outputFiles[0].text, {
   require: (name) => {
     const platform = {
       react: {
+        Component: class {
+          constructor(props) { this.props = props }
+          setState(next) { this.state = { ...this.state, ...next } }
+        },
         createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
         useState: initial => [initial, () => {}], useRef: current => ({ current }),
         useLayoutEffect() {}, useEffect() {}, useMemo: make => make(),
@@ -26,7 +30,7 @@ runInNewContext(bundle.outputFiles[0].text, {
     return platform[name]
   },
 })
-const { ChatRows, ThinkingRow } = module.exports
+const { CardBoundary, ChatRows, ThinkingRow } = module.exports
 
 const roster = { byId: { b: { id: 'b', name: 'Writer' } }, roomsById: {} }
 const MINUTE = 60_000
@@ -89,4 +93,18 @@ test('a settled reasoning row shows the turn’s thinking time when known', () =
   assert.equal(time?.children.join(''), '· 12s')
   const untimed = ThinkingRow({ text: 'one\ntwo' })
   assert.equal(untimed.children[0].children.join(''), 'Thought it through')
+})
+
+test('a failed chat item has an inline retry that only remounts its children', () => {
+  const child = { payload: 'card' }
+  const boundary = new CardBoundary({ children: child })
+  assert.equal(boundary.render(), child)
+  boundary.state = CardBoundary.getDerivedStateFromError(new Error('private renderer details'))
+  const failed = boundary.render()
+  assert.equal(failed.props.role, 'status')
+  assert.equal(failed.children[0].children.join(''), 'This chat item could not be displayed')
+  assert.equal(JSON.stringify(failed).includes('private renderer details'), false)
+  assert.equal(failed.children[1].props.type, 'button')
+  failed.children[1].props.onClick()
+  assert.equal(boundary.render(), child)
 })

@@ -10,6 +10,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "export { ToolCell, TriggerCell, callTree, stackReplies } from './src/client/cells.js'",
+      "export { ClassicNativeViews } from './src/client/classic-native-view.js'",
       "export { QuestionDock } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
       "export { ComputerApprovalDock } from './src/client/computer.js'",
@@ -25,7 +26,7 @@ const sets = []
 const Fragment = Symbol('Fragment')
 const h = (type, props, ...children) => ({ type, props: { ...props, children } })
 const react = {
-  createElement: h, Fragment,
+  createElement: h, Fragment, Component: class {},
   useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   useEffect: (effect) => { effects.push(effect) },
   useLayoutEffect: (effect) => { effects.push(effect) },
@@ -46,7 +47,7 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { ToolCell, TriggerCell, callTree, stackReplies, QuestionDock, SecretDock, ComputerApprovalDock, countCards } = module.exports
+const { ToolCell, TriggerCell, callTree, stackReplies, ClassicNativeViews, QuestionDock, SecretDock, ComputerApprovalDock, countCards } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -54,12 +55,20 @@ const mount = () => {
   effects = []
   return () => { for (const cleanup of cleanups) cleanup() }
 }
-const expand = (node) => {
+const expand = (node, boundaryErrors) => {
+  const child = value => expand(value, boundaryErrors)
   if (node === null || node === undefined || typeof node === 'boolean') return null
-  if (Array.isArray(node)) return node.map(expand)
+  if (Array.isArray(node)) return node.map(child)
   if (typeof node !== 'object') return node
-  if (typeof node.type === 'function') return expand(node.type(node.props))
-  return { ...node, props: { ...node.props, children: expand(node.props.children) } }
+  if (node.type?.name === 'CardBoundary') {
+    try { return child(node.props.children) } catch (error) {
+      if (!boundaryErrors) throw error
+      boundaryErrors.push(error)
+      return null
+    }
+  }
+  if (typeof node.type === 'function') return child(node.type(node.props))
+  return { ...node, props: { ...node.props, children: child(node.props.children) } }
 }
 const text = (node) => {
   if (node === null || node === undefined) return ''
@@ -671,7 +680,9 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   const asked = []
   const actions = { roomProgress: async (id) => { asked.push(id); return progress } }
   const running = program([call('group_relay', 'call-1-1:ptc:1', { running: true })], { running: true })
-  const relay = find(ToolCell(props(running, { sessionId: 'room', actions })), node => node.type?.name === 'GroupReplies')
+  const relayCard = find(ToolCell(props(running, { sessionId: 'room', actions })), node => node.type?.name === 'ToolCard')
+  const relay = relayCard.type(relayCard.props)
+  assert.equal(relay.type?.name, 'GroupReplies')
   effects = []
   sets.length = 0
   relay.type(relay.props)
@@ -779,6 +790,7 @@ test('a reaction on a group post stays on that post, also after it draws again',
     if (Array.isArray(node)) return node.map(reactOf).find(Boolean)
     if (!node || typeof node !== 'object') return undefined
     if (typeof node.props?.react === 'function') return node.props.react
+    if (node.type?.name === 'CardBoundary') return reactOf(node.props.children)
     if (typeof node.type === 'function') return reactOf(node.type(node.props))
     return reactOf(node.props?.children)
   }
@@ -875,4 +887,55 @@ test('completed group answers render persisted views and keep separate message b
   assert.deepEqual(stackReplies(replies).length, 3)
   const reloaded = show(call('group_relay', 'completed-chart', { content: JSON.stringify({ replies }) }), { sessionId: 'room' })
   assert.equal(findAll(reloaded, item => item.props.className === 'bt-chart').length, 1)
+})
+
+test('Classic view replay gives each native chart its own rendering boundary', () => {
+  const view = { type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }] }
+  const viewCall = title => ({ root: call('show_view', title, { args: { title, view }, content: 'The view is on screen.' }) })
+  const cards = ClassicNativeViews({
+    sessionId: 'classic', turn: { turn: 4 },
+    useClassicViewCalls: () => [viewCall('First chart'), viewCall('Second chart')],
+    useRoster: select => select({ ready: true, byId: {}, roomsById: {}, exchangeTurns: {} }),
+    useSurface: select => select({ mode: 'agent' }), actions: {},
+  })
+  assert.equal(cards.length, 2)
+  assert.equal(cards[0].type.name, 'CardBoundary')
+  assert.equal(cards[1].type.name, 'CardBoundary')
+  assert.notEqual(cards[0].props.key, cards[1].props.key)
+  assert.equal(findAll(expand(cards), item => item.type === 'figure' && item.props['data-kind'] === 'bar').length, 2)
+})
+
+test('a bad Classic replay accessor is retried inside its own boundary', () => {
+  const view = { type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }] }
+  const good = call('show_view', 'good', { args: { title: 'Healthy chart', view }, content: 'The view is on screen.' })
+  let ready = false
+  const bad = { ...good, callId: 'bad', args: {
+    text() { if (!ready) throw new Error('Partial arguments unavailable'); return 'Recovered chart' },
+    value: () => view,
+  } }
+  const [failed, healthy] = ClassicNativeViews({
+    sessionId: 'classic', turn: { turn: 4 },
+    useClassicViewCalls: () => [{ root: bad }, { root: good }],
+    useRoster: select => select({ ready: true, byId: {}, roomsById: {}, exchangeTurns: {} }),
+    useSurface: select => select({ mode: 'agent' }), actions: {},
+  })
+  assert.equal(failed.type.name, 'CardBoundary')
+  assert.match(text(expand(healthy)), /Healthy chart/)
+  assert.throws(() => expand(failed), /Partial arguments unavailable/)
+  ready = true
+  assert.match(text(expand(failed)), /Recovered chart/)
+})
+
+test('malformed group reply metadata leaves a healthy chart in the same relay', () => {
+  const view = { type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }] }
+  const replies = [
+    { botId: { toString: null }, text: 'Malformed reply metadata' },
+    { kind: 'view', botId: 'writer', title: 'Healthy group chart', view },
+  ]
+  const errors = []
+  const tree = expand(ToolCell(props(call('group_relay', 'group', { content: { replies } }), { sessionId: 'room' })), errors)
+  effects = []
+  assert.equal(errors.length, 1)
+  assert.match(text(tree), /Healthy group chart/)
+  assert.equal(findAll(tree, item => item.type === 'svg' && item.props.className === 'bt-chart-svg').length, 1)
 })

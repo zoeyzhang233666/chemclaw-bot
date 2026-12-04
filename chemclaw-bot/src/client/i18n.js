@@ -131,6 +131,7 @@ const ZH = {
   'Trading date': '交易日期',
   'Advanced charts': '高级图表',
   Retry: '重试',
+  'This chat item could not be displayed': '这条聊天内容暂时无法显示',
   'Load richer charts when needed. When off, show their data as tables.': '需要时加载更多图表。关闭后以表格展示其数据。',
   'Chart unavailable. Your data is shown as a table.': '图表暂不可用，已用表格展示数据。',
   'This data is shown as a table to preserve missing values or axis limits.': '当前数据含缺失值或超出坐标范围，已用表格完整展示。',

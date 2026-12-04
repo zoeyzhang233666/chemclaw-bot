@@ -343,6 +343,7 @@ var ZH = {
   "Trading date": "交易日期",
   "Advanced charts": "高级图表",
   Retry: "重试",
+  "This chat item could not be displayed": "这条聊天内容暂时无法显示",
   "Load richer charts when needed. When off, show their data as tables.": "需要时加载更多图表。关闭后以表格展示其数据。",
   "Chart unavailable. Your data is shown as a table.": "图表暂不可用，已用表格展示数据。",
   "This data is shown as a table to preserve missing values or axis limits.": "当前数据含缺失值或超出坐标范围，已用表格完整展示。",
@@ -11733,6 +11734,21 @@ function installGenuiPresentation(ctx) {
 // src/client/cells.js
 var import_react24 = require("react");
 var import_react_dom3 = require("react-dom");
+var CardBoundary = class extends import_react24.Component {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (0, import_react24.createElement)(
+      "div",
+      { className: "bt-event bt-event-error", role: "status" },
+      (0, import_react24.createElement)("span", null, t("This chat item could not be displayed")),
+      (0, import_react24.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => this.setState({ failed: false }) }, t("Retry"))
+    );
+  }
+};
 var mdLabels3 = () => ({ code: { copyLabel: t("Copy"), copiedLabel: t("Copied") }, footnotes: t("Footnotes") });
 function Bubbles({ texts: texts2, genui, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole }) {
   const onClick = (event) => {
@@ -11748,8 +11764,7 @@ function Bubbles({ texts: texts2, genui, roster, selfId, actions, streaming, ses
     { className: "bt-astack", "data-lead": lead ? "" : void 0, onClickCapture: onClick },
     texts2.map((text, index) => {
       const last = index === texts2.length - 1;
-      return (0, import_react24.createElement)(Bubble, {
-        key: index,
+      return (0, import_react24.createElement)(CardBoundary, { key: index }, (0, import_react24.createElement)(Bubble, {
         text,
         index,
         genui: genui?.[index],
@@ -11764,7 +11779,7 @@ function Bubbles({ texts: texts2, genui, roster, selfId, actions, streaming, ses
         live: streaming && last,
         lead: lead && last ? lead : null,
         whole: last ? whole : void 0
-      });
+      }));
     })
   );
 }
@@ -12290,7 +12305,11 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi }) {
     case "answer":
       return (0, import_react24.createElement)(AnsweredReply, { key, node: { data: row } });
     case "view":
-      return (0, import_react24.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: { title: row.title, view: row.view }, done: true, roster, actions });
+      return (0, import_react24.createElement)(
+        CardBoundary,
+        { key: `${sessionId}:view:${row.callId ?? key}` },
+        (0, import_react24.createElement)(WidgetCell, { sessionId, callId: row.callId, args: { title: row.title, view: row.view }, done: true, roster, actions })
+      );
     case "bot": {
       const bubbles = (0, import_react24.createElement)(Bubbles, { key, texts: row.texts, genui: row.genui, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE });
       const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
@@ -12566,6 +12585,78 @@ function useLiveNote(actions, sessionId, id, entry) {
     return () => actions.noteLive(sessionId, id, null);
   }, [sessionId, id, key]);
 }
+function GroupReplyCard({ reply, index, texts: texts2, time, duration, sessionId, eventSeq, callId, done, roster, room: room2, actions, useUi }) {
+  const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
+  if (reply.kind === "view") {
+    return (0, import_react24.createElement)("div", { className: "bt-group-view" }, (0, import_react24.createElement)(DeliveredView, { title: reply.title, view: reply.view }));
+  }
+  if (reply.kind === "user") {
+    return (0, import_react24.createElement)("div", { key: `user-${index}`, className: "bt-urow" }, (0, import_react24.createElement)(
+      "div",
+      { className: "bt-ububble" },
+      (0, import_react24.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: reply.text, labels: mdLabels3(), variant: "compact" }),
+      Number.isFinite(time) ? (0, import_react24.createElement)("div", { className: "bt-utime", title: clockLabel(time) }, messageClock(time)) : null
+    ));
+  }
+  if (reply.kind === "failed") {
+    return (0, import_react24.createElement)(
+      "div",
+      { key: `${reply.botId}-${index}`, className: "bt-event bt-event-error", role: "status", title: [reply.code, reply.status, reply.text].filter(Boolean).join(" · ") },
+      t("{name} could not answer: {reason}", { name: bot.name, reason: failureLabel(reply.code, reply.text) })
+    );
+  }
+  if (reply.kind === "lookup") {
+    return (0, import_react24.createElement)(
+      "div",
+      { key: `${reply.botId}-${index}`, className: "bt-event" },
+      reply.text ? t("{name} looked up its own chat for “{text}”", { name: bot.name, text: reply.text }) : t("{name} looked up its own chat", { name: bot.name })
+    );
+  }
+  if (reply.kind === "missed") {
+    return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} didn't answer in time", { name: bot.name }));
+  }
+  if (reply.kind === "admin-passed") {
+    return (0, import_react24.createElement)(
+      "div",
+      { key: `${reply.botId}-${index}`, className: "bt-event" },
+      t("{name} did not answer or call anyone; call a member with @Name", { name: bot.name })
+    );
+  }
+  if (reply.kind === "paused") {
+    return (0, import_react24.createElement)(
+      "div",
+      { key: `paused-${index}`, className: "bt-event" },
+      (0, import_react24.createElement)("span", null, t("Paused after {count} Bot relays. Waiting: {names}", { count: reply.count, names: (reply.names ?? []).join(t(" and ")) })),
+      room2?.paused?.length > 0 ? (0, import_react24.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.continueRoom(sessionId) }, t("Continue")) : null
+    );
+  }
+  if (reply.kind === "resumed") {
+    return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} was cut off by a restart and picked its work back up", { name: bot.name }));
+  }
+  if (reply.kind === "cut") {
+    return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} was cut off by a restart again and stopped", { name: bot.name }));
+  }
+  if (reply.kind === "approval" || reply.kind === "working") {
+    return (0, import_react24.createElement)(
+      "div",
+      { key: `${reply.botId}-${index}`, className: "bt-event" },
+      (0, import_react24.createElement)(
+        "button",
+        { type: "button", className: "bt-event-whole", onClick: () => actions.showDetails(sessionId) },
+        (0, import_react24.createElement)(BotMark, { bot, size: 16 }),
+        (0, import_react24.createElement)("span", { className: "bt-event-name" }, t(reply.kind === "working" ? "{name} started on it" : "{name} paused for your approval", { name: bot.name }))
+      )
+    );
+  }
+  if (reply.kind === "stopped") {
+    return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("You stopped {name}'s work", { name: bot.name }));
+  }
+  if (reply.kind === "done") {
+    return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} finished its work", { name: bot.name }));
+  }
+  const genui = done ? texts2.map((_, offset) => ({ source: `chemclaw-bot/group/${callId}`, threadId: sessionId, eventSeq, contentBlockIndex: index + offset })) : void 0;
+  return (0, import_react24.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, genui, room: room2, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : void 0, useUi, time, duration });
+}
 function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content, roster, actions, useUi, useWork }) {
   const [live, setLive] = (0, import_react24.useState)({ replies: [], speaking: null, drafts: [] });
   (0, import_react24.useEffect)(() => {
@@ -12597,7 +12688,7 @@ function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content,
     replies = parsed.broken && !parsed.replies.length ? live.replies : parsed.replies;
     broken = parsed.broken;
   }
-  const posted = new Set(replies.flatMap((reply) => reply.text ? [`${reply.botId}\0${reply.text}`] : []));
+  const posted = new Set(replies.flatMap((reply) => typeof reply.botId === "string" && reply.text ? [`${reply.botId}\0${reply.text}`] : []));
   const drafts = done ? [] : (live.drafts ?? []).filter((draft) => !posted.has(`${draft.botId}\0${draft.text}`));
   const preparing = !done && !live.speaking && replies.length === 0 && drafts.length === 0;
   const pending2 = done || !live.speaking || drafts.some((draft) => draft.botId === live.speaking) ? [] : [live.speaking];
@@ -12614,77 +12705,11 @@ function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content,
     "div",
     { className: "bt-group-replies" },
     preparing ? (0, import_react24.createElement)("div", { className: "bt-activity", role: "status" }, (0, import_react24.createElement)(Shimmer, null, t("Preparing group reply…"))) : null,
-    stackReplies(replies).map(({ reply, index, texts: texts2, time, duration }) => {
-      const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
-      if (reply.kind === "view") {
-        return (0, import_react24.createElement)("div", { key: `view-${reply.id ?? index}`, className: "bt-group-view" }, (0, import_react24.createElement)(DeliveredView, { title: reply.title, view: reply.view }));
-      }
-      if (reply.kind === "user") {
-        return (0, import_react24.createElement)("div", { key: `user-${index}`, className: "bt-urow" }, (0, import_react24.createElement)(
-          "div",
-          { className: "bt-ububble" },
-          (0, import_react24.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: reply.text, labels: mdLabels3(), variant: "compact" }),
-          Number.isFinite(time) ? (0, import_react24.createElement)("div", { className: "bt-utime", title: clockLabel(time) }, messageClock(time)) : null
-        ));
-      }
-      if (reply.kind === "failed") {
-        return (0, import_react24.createElement)(
-          "div",
-          { key: `${reply.botId}-${index}`, className: "bt-event bt-event-error", role: "status", title: [reply.code, reply.status, reply.text].filter(Boolean).join(" · ") },
-          t("{name} could not answer: {reason}", { name: bot.name, reason: failureLabel(reply.code, reply.text) })
-        );
-      }
-      if (reply.kind === "lookup") {
-        return (0, import_react24.createElement)(
-          "div",
-          { key: `${reply.botId}-${index}`, className: "bt-event" },
-          reply.text ? t("{name} looked up its own chat for “{text}”", { name: bot.name, text: reply.text }) : t("{name} looked up its own chat", { name: bot.name })
-        );
-      }
-      if (reply.kind === "missed") {
-        return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} didn't answer in time", { name: bot.name }));
-      }
-      if (reply.kind === "admin-passed") {
-        return (0, import_react24.createElement)(
-          "div",
-          { key: `${reply.botId}-${index}`, className: "bt-event" },
-          t("{name} did not answer or call anyone; call a member with @Name", { name: bot.name })
-        );
-      }
-      if (reply.kind === "paused") {
-        return (0, import_react24.createElement)(
-          "div",
-          { key: `paused-${index}`, className: "bt-event" },
-          (0, import_react24.createElement)("span", null, t("Paused after {count} Bot relays. Waiting: {names}", { count: reply.count, names: (reply.names ?? []).join(t(" and ")) })),
-          room2?.paused?.length > 0 ? (0, import_react24.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.continueRoom(sessionId) }, t("Continue")) : null
-        );
-      }
-      if (reply.kind === "resumed") {
-        return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} was cut off by a restart and picked its work back up", { name: bot.name }));
-      }
-      if (reply.kind === "cut") {
-        return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} was cut off by a restart again and stopped", { name: bot.name }));
-      }
-      if (reply.kind === "approval" || reply.kind === "working") {
-        return (0, import_react24.createElement)(
-          "div",
-          { key: `${reply.botId}-${index}`, className: "bt-event" },
-          (0, import_react24.createElement)(
-            "button",
-            { type: "button", className: "bt-event-whole", onClick: () => actions.showDetails(sessionId) },
-            (0, import_react24.createElement)(BotMark, { bot, size: 16 }),
-            (0, import_react24.createElement)("span", { className: "bt-event-name" }, t(reply.kind === "working" ? "{name} started on it" : "{name} paused for your approval", { name: bot.name }))
-          )
-        );
-      }
-      if (reply.kind === "stopped") {
-        return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("You stopped {name}'s work", { name: bot.name }));
-      }
-      if (reply.kind === "done") {
-        return (0, import_react24.createElement)("div", { key: `${reply.botId}-${index}`, className: "bt-event" }, t("{name} finished its work", { name: bot.name }));
-      }
-      const genui = done ? texts2.map((_, offset) => ({ source: `chemclaw-bot/group/${callId}`, threadId: sessionId, eventSeq, contentBlockIndex: index + offset })) : void 0;
-      return (0, import_react24.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, genui, room: room2, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : void 0, useUi, time, duration });
+    stackReplies(replies).map((item) => {
+      const { reply, index } = item;
+      const id = typeof reply.botId === "string" ? reply.botId : "";
+      const key = reply.kind === "view" ? `view-${typeof reply.id === "string" ? reply.id : index}` : `${id}-${index}`;
+      return (0, import_react24.createElement)(CardBoundary, { key }, (0, import_react24.createElement)(GroupReplyCard, { ...item, sessionId, eventSeq, callId, done, roster, room: room2, actions, useUi }));
     }),
     drafts.map((draft) => {
       const bot = roster.byId[draft.botId];
@@ -12727,7 +12752,7 @@ function useShownCards(actions, sessionId, callIds) {
     return () => actions.noteCards(sessionId, ids, -1);
   }, [sessionId, key]);
 }
-function renderCall(call2, { sessionId, eventSeq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks }) {
+function ToolCard({ call: call2, env: { sessionId, eventSeq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks } }) {
   const tool = toolName(call2);
   const done = call2.kind === "tool-result";
   const { text: arg, value: argValue } = toolArgs(call2);
@@ -12833,7 +12858,7 @@ function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, us
   useShownCards(actions, sessionId, drawn.filter((call2) => CARDS.has(toolName(call2)) && call2.callId).map((call2) => call2.callId));
   if (drawn.length === 0) return null;
   const env = { sessionId, eventSeq: root.seq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages } };
-  return (0, import_react24.createElement)(import_react24.Fragment, null, drawn.map((call2, index) => (0, import_react24.createElement)(import_react24.Fragment, { key: call2.callId ?? index }, renderCall(call2, env))));
+  return (0, import_react24.createElement)(import_react24.Fragment, null, drawn.map((call2, index) => (0, import_react24.createElement)(CardBoundary, { key: call2.callId ?? index }, (0, import_react24.createElement)(ToolCard, { call: call2, env }))));
 }
 
 // src/shared/context-recovery.js
@@ -28360,27 +28385,47 @@ function displayView(title, blueprint) {
   const view = checkShownView(title, blueprint);
   return view.error === void 0 && !view.interactive ? view : null;
 }
+function replayView(readView) {
+  try {
+    return readView();
+  } catch {
+    return { readView };
+  }
+}
 function collectViews(block, cards) {
+  if (!block || typeof block !== "object") return;
   if (block.kind === "tool-result") {
     const name = toolName(block);
     const settled = !block.isError && !block.error && !block.meta?.stopped;
     if (name === "show_view") {
-      const args = toolArgs(block);
-      const shown = settled && contentText(block.content).trim() === "The view is on screen.";
-      cards.set(block.callId, shown ? displayView(args.text("title"), args.value("view")) : null);
+      cards.set(block.callId, settled ? replayView(() => {
+        if (contentText(block.content).trim() !== "The view is on screen.") return null;
+        const args = toolArgs(block);
+        return displayView(args.text("title"), args.value("view"));
+      }) : null);
     } else if (name === "group_relay" && settled) {
-      for (const [index, reply] of parseReplies(contentText(block.content)).replies.entries()) {
-        const key = `${block.callId}:${index}`;
-        if (reply.kind === "view") {
-          const view = displayView(reply.title, reply.view);
-          if (view) cards.set(key, view);
-        } else if (reply.kind === void 0 && reply.botId && typeof reply.text === "string" && hasGenuiFence(reply.text)) {
-          cards.set(key, { reply, source: `chemclaw-bot/group/${block.callId}`, eventSeq: block.seq, contentBlockIndex: index });
-        }
-      }
+      const readReplies = () => parseReplies(contentText(block.content)).replies;
+      const replay = replayView(readReplies);
+      if (replay.readView) cards.set(`group:${block.callId}`, { readView: () => collectGroupViews(block, readReplies()) });
+      else for (const [key, view] of collectGroupViews(block, replay)) cards.set(key, view);
     }
   }
-  for (const child of block.subCalls ?? []) collectViews(child, cards);
+  if (Array.isArray(block.subCalls)) {
+    for (const child of block.subCalls) collectViews(child, cards);
+  }
+}
+function collectGroupViews(block, replies) {
+  return replies.flatMap((reply, index) => {
+    const key = `${block.callId}:${index}`;
+    if (reply.kind === "view") {
+      const view = replayView(() => displayView(reply.title, reply.view));
+      return view ? [[key, view]] : [];
+    }
+    if (reply.kind === void 0 && typeof reply.botId === "string" && typeof reply.text === "string" && hasGenuiFence(reply.text)) {
+      return [[key, { reply, source: `chemclaw-bot/group/${block.callId}`, eventSeq: block.seq, contentBlockIndex: index }]];
+    }
+    return [];
+  });
 }
 function GroupGenuiReplay({ item, sessionId, useRoster, actions }) {
   const roster = useRoster((state) => state);
@@ -28397,6 +28442,13 @@ function GroupGenuiReplay({ item, sessionId, useRoster, actions }) {
     genui: [{ source, threadId: sessionId, eventSeq, contentBlockIndex }]
   });
 }
+function NativeReplayCard({ item, sessionId, useRoster, actions }) {
+  const view = item.readView ? item.readView() : item;
+  if (Array.isArray(view)) return renderReplays(view, { sessionId, useRoster, actions });
+  if (view === null) return null;
+  return view.reply ? (0, import_react64.createElement)(GroupGenuiReplay, { item: view, sessionId, useRoster, actions }) : (0, import_react64.createElement)("div", { className: "bt-q-inline", "data-classic-native-view": "" }, (0, import_react64.createElement)(DeliveredView, view));
+}
+var renderReplays = (views, props) => views.map(([id, item]) => (0, import_react64.createElement)(CardBoundary, { key: `${props.sessionId}:${id}` }, (0, import_react64.createElement)(NativeReplayCard, { item, ...props })));
 function ClassicNativeViews({ sessionId, turn, useClassicViewCalls, useRoster, useSurface, actions }) {
   const tools = useClassicViewCalls(String(turn.turn));
   const expertSurface = useSurface((state) => groupsFor(state).conversation);
@@ -28406,7 +28458,7 @@ function ClassicNativeViews({ sessionId, turn, useClassicViewCalls, useRoster, u
   const cards = /* @__PURE__ */ new Map();
   for (const { root } of tools) collectViews(root, cards);
   const views = [...cards].filter(([, view]) => view !== null);
-  if (views.length > 0) return views.map(([id, view]) => view.reply ? (0, import_react64.createElement)(GroupGenuiReplay, { key: id, item: view, sessionId, useRoster, actions }) : (0, import_react64.createElement)("div", { key: id, className: "bt-q-inline", "data-classic-native-view": "" }, (0, import_react64.createElement)(DeliveredView, view)));
+  if (views.length > 0) return renderReplays(views, { sessionId, useRoster, actions });
   return cards.size > 0 && !teamOwned ? (0, import_react64.createElement)("p", { role: "status", className: "bt-view-muted" }, t("The native card could not be displayed.")) : null;
 }
 

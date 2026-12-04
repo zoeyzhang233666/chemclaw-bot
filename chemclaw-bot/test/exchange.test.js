@@ -49,6 +49,7 @@ function rig(initial) {
   }
   const react = {
     Fragment: 'fragment',
+    Component: class {},
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
     useRef: (current) => { const i = at++; return slots[i] ??= { current } },
     useState: (initialValue) => {
