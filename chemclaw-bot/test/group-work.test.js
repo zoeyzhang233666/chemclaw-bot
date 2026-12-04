@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as realDelay } from 'node:timers/promises'
-import { apply } from './legacy-runtime.js'
+import { createRuntime } from './legacy-runtime.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
-import { GROUP_LINE_READ, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, TEXT_KEPT } from '../src/host/constants.js'
+import { GROUP_LINE_READ, MESSAGE_INLINE_MAX, ROOM_REPLY_TIMEOUT_MS, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, TEXT_KEPT } from '../src/host/constants.js'
 
 // Chief, the admin of group 'r1', speaks there from 'ga'; Writer from 'gb'; Tester from 'gc'.
 const seed = (room = {}, extraRooms = {}) => ({
@@ -63,7 +63,7 @@ async function start(t, room, services, extraRooms) {
   let route
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
-  apply(ctx, { home })
+  const rt = createRuntime(ctx, { home })
   t.after(async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -113,7 +113,7 @@ async function start(t, room, services, extraRooms) {
     return { content: post.content, source: post.source }
   }
   await tool('list_bots', {}, 'a')
-  return { home, ctx, agentOf, emit, tool, call, begin, finish, round, say, takePost }
+  return { home, ctx, rt, agentOf, emit, tool, call, begin, finish, round, say, takePost }
 }
 
 const settle = async (check) => {
@@ -1582,4 +1582,115 @@ test('a late completed answer carries its chart into the next relay once', async
   const second = host.round('late-delivery', post)
   await settle(() => second() !== undefined)
   assert.equal(second().replies.filter(row => row.kind === 'view').length, 1)
+})
+
+test('an expert waiting on a scheduled 429 retry does not block a sibling in a round with no report', async (t) => {
+  const host = await start(t)
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer @Tester Review the document' }, 'a')
+  assert.match(posted, /posted|replies/i)
+  const done = host.round('retry-with-sibling', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const failure = { code: 'RATE_LIMIT', status: 429, message: 'retry later' }
+  host.emit('gb', 'llm/retry', { turn: 99, step: 1, delayMs: 60_000, failure })
+  assert.equal(host.agentOf('gc').calls.length, 0, 'a retry for a stale turn cannot yield this speaker')
+  // During rollover both Sessions can temporarily still be registered as the
+  // same expert. An old event cannot settle the current exchange's waiter.
+  host.rt.groupOwners.set('archived-gb', { botId: 'b', roomId: 'r1' })
+  host.rt.yieldRoomProviderRetry('archived-gb', message.source.exchangeId)
+  assert.ok(host.rt.roomWaiters.has(message.source.exchangeId), 'an old Session cannot yield the current waiter')
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, delayMs: 60_000, failure })
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  assert.equal(host.agentOf('gb').calls.length, 1, 'the group must not dispatch a duplicate retry')
+  host.begin('gc'); host.finish('gc', 'Review is complete.')
+  await settle(() => done() !== undefined)
+  assert.deepEqual(kinds(done()), [['working', 'Writer'], ['message', 'Tester']])
+  host.emit('gb', 'llm/retry-started', { turn: 1, step: 1 })
+  host.finish('gb', 'Writer finished after retry.')
+  await settle(() => host.agentOf('r1').calls.some(item => /Writer finished after retry/.test(text(item))))
+  assert.equal(host.agentOf('a').calls.length, 0, 'a round without report_back sends no private report')
+  assert.equal(message.source.roomId, 'r1')
+})
+
+test('a scheduled 429 retry keeps the only requested expert attached to its report', async (t) => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer Review the document', report_back: true }, 'a')
+  const done = host.round('retry-without-sibling', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, failure: { code: 'HTTP_429' }, delayMs: 60_000 })
+  await realDelay(20)
+  assert.equal(done(), undefined)
+  assert.deepEqual(host.agentOf('a').calls, [])
+  assert.deepEqual(host.agentOf('gc').calls, [])
+  host.finish('gb', 'Writer finished after retry.')
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  assert.deepEqual(kinds(done()), [['message', 'Writer']])
+  assert.match(text(host.agentOf('a').calls[0]), /Writer: Writer finished after retry\./)
+  assert.deepEqual(host.agentOf('r1').calls, [])
+})
+
+test('a report includes the last expert even when an earlier expert has already replied', async t => {
+  const host = await start(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer @Tester Review the document', report_back: true }, 'a')
+  const done = host.round('retry-after-sibling', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb'); host.finish('gb', 'Writer has completed the review.')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc')
+  host.emit('gc', 'llm/retry', { turn: 1, step: 1, delayMs: 60_000, failure: { status: 429 } })
+  host.rt.workRoomTurn('gc', 'read')
+  host.rt.yieldRoomTurn('gc')
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await realDelay(20)
+  assert.equal(done(), undefined)
+  assert.deepEqual(host.agentOf('a').calls, [])
+  host.finish('gc', 'Tester found the missing evidence.')
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  assert.deepEqual(kinds(done()), [['message', 'Writer'], ['message', 'Tester']])
+  const report = text(host.agentOf('a').calls[0])
+  assert.match(report, /Writer: Writer has completed the review/)
+  assert.match(report, /Tester: Tester found the missing evidence/)
+  assert.equal(host.agentOf('gc').calls.length, 1)
+})
+
+test('a repeatedly rate-limited report shows the missing expert when later retries reach the same deadline', async t => {
+  const host = await start(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer @Tester Review the document', report_back: true }, 'a')
+  const done = host.round('retry-report-deadline', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  const failure = { code: 'RATE_LIMIT', status: 429 }
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, failure })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, failure })
+  assert.deepEqual(host.agentOf('gc').calls, [])
+  assert.deepEqual(host.agentOf('a').calls, [])
+  t.mock.timers.tick(ROOM_REPLY_TIMEOUT_MS - ROOM_WORK_GRACE_MS)
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc'); host.finish('gc', 'Tester finished.')
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  const report = text(host.agentOf('a').calls[0])
+  assert.match(report, /Tester: Tester finished/)
+  assert.match(report, /No result by the reply deadline: Writer/)
+  assert.doesNotMatch(report, /Stayed silent: Writer/)
+})
+
+test('a failed retry is reported once as a terminal outcome', async t => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Writer Review the document', report_back: true }, 'a')
+  const done = host.round('retry-fails-report', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'llm/retry', { turn: 1, step: 1, failure: { status: 429 } })
+  assert.deepEqual(host.agentOf('a').calls, [])
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'error', error: {
+    code: 'RATE_LIMIT', status: 429, message: 'Retry budget exhausted',
+  } } })
+  await settle(() => done() !== undefined && host.agentOf('a').calls.length === 1)
+  assert.deepEqual(kinds(done()), [['failed', 'Writer']])
+  assert.match(text(host.agentOf('a').calls[0]), /Could not answer because their model call failed: Writer/)
+  assert.deepEqual(host.agentOf('r1').calls, [])
 })
