@@ -343,6 +343,7 @@ var ZH = {
   "Trading date": "交易日期",
   "Advanced charts": "高级图表",
   Retry: "重试",
+  "This chat item could not be displayed": "这条聊天内容暂时无法显示",
   "Load richer charts when needed. When off, show their data as tables.": "需要时加载更多图表。关闭后以表格展示其数据。",
   "Chart unavailable. Your data is shown as a table.": "图表暂不可用，已用表格展示数据。",
   "This data is shown as a table to preserve missing values or axis limits.": "当前数据含缺失值或超出坐标范围，已用表格完整展示。",
@@ -11733,6 +11734,21 @@ function installGenuiPresentation(ctx) {
 // src/client/cells.js
 var import_react24 = require("react");
 var import_react_dom3 = require("react-dom");
+var CardBoundary = class extends import_react24.Component {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (0, import_react24.createElement)(
+      "div",
+      { className: "bt-event bt-event-error", role: "status" },
+      (0, import_react24.createElement)("span", null, t("This chat item could not be displayed")),
+      (0, import_react24.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => this.setState({ failed: false }) }, t("Retry"))
+    );
+  }
+};
 var mdLabels3 = () => ({ code: { copyLabel: t("Copy"), copiedLabel: t("Copied") }, footnotes: t("Footnotes") });
 function Bubbles({ texts: texts2, genui, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole }) {
   const onClick = (event) => {
@@ -11748,8 +11764,7 @@ function Bubbles({ texts: texts2, genui, roster, selfId, actions, streaming, ses
     { className: "bt-astack", "data-lead": lead ? "" : void 0, onClickCapture: onClick },
     texts2.map((text, index) => {
       const last = index === texts2.length - 1;
-      return (0, import_react24.createElement)(Bubble, {
-        key: index,
+      return (0, import_react24.createElement)(CardBoundary, { key: index }, (0, import_react24.createElement)(Bubble, {
         text,
         index,
         genui: genui?.[index],
@@ -11764,7 +11779,7 @@ function Bubbles({ texts: texts2, genui, roster, selfId, actions, streaming, ses
         live: streaming && last,
         lead: lead && last ? lead : null,
         whole: last ? whole : void 0
-      });
+      }));
     })
   );
 }
@@ -12290,7 +12305,11 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi }) {
     case "answer":
       return (0, import_react24.createElement)(AnsweredReply, { key, node: { data: row } });
     case "view":
-      return (0, import_react24.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: { title: row.title, view: row.view }, done: true, roster, actions });
+      return (0, import_react24.createElement)(
+        CardBoundary,
+        { key: `${sessionId}:view:${row.callId ?? key}` },
+        (0, import_react24.createElement)(WidgetCell, { sessionId, callId: row.callId, args: { title: row.title, view: row.view }, done: true, roster, actions })
+      );
     case "bot": {
       const bubbles = (0, import_react24.createElement)(Bubbles, { key, texts: row.texts, genui: row.genui, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE });
       const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
@@ -12617,7 +12636,7 @@ function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content,
     stackReplies(replies).map(({ reply, index, texts: texts2, time, duration }) => {
       const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
       if (reply.kind === "view") {
-        return (0, import_react24.createElement)("div", { key: `view-${reply.id ?? index}`, className: "bt-group-view" }, (0, import_react24.createElement)(DeliveredView, { title: reply.title, view: reply.view }));
+        return (0, import_react24.createElement)("div", { key: `view-${reply.id ?? index}`, className: "bt-group-view" }, (0, import_react24.createElement)(CardBoundary, null, (0, import_react24.createElement)(DeliveredView, { title: reply.title, view: reply.view })));
       }
       if (reply.kind === "user") {
         return (0, import_react24.createElement)("div", { key: `user-${index}`, className: "bt-urow" }, (0, import_react24.createElement)(
@@ -12727,7 +12746,7 @@ function useShownCards(actions, sessionId, callIds) {
     return () => actions.noteCards(sessionId, ids, -1);
   }, [sessionId, key]);
 }
-function renderCall(call2, { sessionId, eventSeq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks }) {
+function ToolCard({ call: call2, env: { sessionId, eventSeq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks } }) {
   const tool = toolName(call2);
   const done = call2.kind === "tool-result";
   const { text: arg, value: argValue } = toolArgs(call2);
@@ -12833,7 +12852,7 @@ function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, us
   useShownCards(actions, sessionId, drawn.filter((call2) => CARDS.has(toolName(call2)) && call2.callId).map((call2) => call2.callId));
   if (drawn.length === 0) return null;
   const env = { sessionId, eventSeq: root.seq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages } };
-  return (0, import_react24.createElement)(import_react24.Fragment, null, drawn.map((call2, index) => (0, import_react24.createElement)(import_react24.Fragment, { key: call2.callId ?? index }, renderCall(call2, env))));
+  return (0, import_react24.createElement)(import_react24.Fragment, null, drawn.map((call2, index) => (0, import_react24.createElement)(CardBoundary, { key: call2.callId ?? index }, (0, import_react24.createElement)(ToolCard, { call: call2, env }))));
 }
 
 // src/shared/context-recovery.js
@@ -28406,7 +28425,7 @@ function ClassicNativeViews({ sessionId, turn, useClassicViewCalls, useRoster, u
   const cards = /* @__PURE__ */ new Map();
   for (const { root } of tools) collectViews(root, cards);
   const views = [...cards].filter(([, view]) => view !== null);
-  if (views.length > 0) return views.map(([id, view]) => view.reply ? (0, import_react64.createElement)(GroupGenuiReplay, { key: id, item: view, sessionId, useRoster, actions }) : (0, import_react64.createElement)("div", { key: id, className: "bt-q-inline", "data-classic-native-view": "" }, (0, import_react64.createElement)(DeliveredView, view)));
+  if (views.length > 0) return views.map(([id, view]) => (0, import_react64.createElement)(CardBoundary, { key: `${sessionId}:${id}` }, view.reply ? (0, import_react64.createElement)(GroupGenuiReplay, { item: view, sessionId, useRoster, actions }) : (0, import_react64.createElement)("div", { className: "bt-q-inline", "data-classic-native-view": "" }, (0, import_react64.createElement)(DeliveredView, view))));
   return cards.size > 0 && !teamOwned ? (0, import_react64.createElement)("p", { role: "status", className: "bt-view-muted" }, t("The native card could not be displayed.")) : null;
 }
 

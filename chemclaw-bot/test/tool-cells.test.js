@@ -25,7 +25,7 @@ const sets = []
 const Fragment = Symbol('Fragment')
 const h = (type, props, ...children) => ({ type, props: { ...props, children } })
 const react = {
-  createElement: h, Fragment,
+  createElement: h, Fragment, Component: class {},
   useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   useEffect: (effect) => { effects.push(effect) },
   useLayoutEffect: (effect) => { effects.push(effect) },
@@ -58,6 +58,7 @@ const expand = (node) => {
   if (node === null || node === undefined || typeof node === 'boolean') return null
   if (Array.isArray(node)) return node.map(expand)
   if (typeof node !== 'object') return node
+  if (node.type?.name === 'CardBoundary') return expand(node.props.children)
   if (typeof node.type === 'function') return expand(node.type(node.props))
   return { ...node, props: { ...node.props, children: expand(node.props.children) } }
 }
@@ -671,7 +672,9 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   const asked = []
   const actions = { roomProgress: async (id) => { asked.push(id); return progress } }
   const running = program([call('group_relay', 'call-1-1:ptc:1', { running: true })], { running: true })
-  const relay = find(ToolCell(props(running, { sessionId: 'room', actions })), node => node.type?.name === 'GroupReplies')
+  const relayCard = find(ToolCell(props(running, { sessionId: 'room', actions })), node => node.type?.name === 'ToolCard')
+  const relay = relayCard.type(relayCard.props)
+  assert.equal(relay.type?.name, 'GroupReplies')
   effects = []
   sets.length = 0
   relay.type(relay.props)
@@ -779,6 +782,7 @@ test('a reaction on a group post stays on that post, also after it draws again',
     if (Array.isArray(node)) return node.map(reactOf).find(Boolean)
     if (!node || typeof node !== 'object') return undefined
     if (typeof node.props?.react === 'function') return node.props.react
+    if (node.type?.name === 'CardBoundary') return reactOf(node.props.children)
     if (typeof node.type === 'function') return reactOf(node.type(node.props))
     return reactOf(node.props?.children)
   }

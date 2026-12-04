@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Component, createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { MarkdownText } from './dsh-primitives.js'
 import { inkText } from './inks.js'
@@ -30,6 +30,23 @@ import { stripGraphicControlLines } from '../shared/genui-fences.js'
 
 export { clockLabel }
 
+// A failed card can be remounted locally without replaying its tool request or
+// replacing its neighbours. Healthy cards gain no extra DOM wrapper.
+export class CardBoundary extends Component {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children
+    return h('div', { className: 'bt-event bt-event-error', role: 'status' },
+      h('span', null, t('This chat item could not be displayed')),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => this.setState({ failed: false }) }, t('Retry')))
+  }
+}
+
 // -------------------------------------------------------------------------
 // Chat cells
 
@@ -51,13 +68,13 @@ export function Bubbles({ texts, genui, roster, selfId, actions, streaming, sess
   return h('div', { className: 'bt-astack', 'data-lead': lead ? '' : undefined, onClickCapture: onClick },
     texts.map((text, index) => {
       const last = index === texts.length - 1
-      return h(Bubble, {
-        key: index, text, index, genui: genui?.[index], roster, selfId, actions, sessionId, msgKey, mentions, fold,
+      return h(CardBoundary, { key: index }, h(Bubble, {
+        text, index, genui: genui?.[index], roster, selfId, actions, sessionId, msgKey, mentions, fold,
         picked: msgKey ? reactions?.[index] ?? [] : [],
         live: streaming && last,
         lead: lead && last ? lead : null,
         whole: last ? whole : undefined,
-      })
+      }))
     }))
 }
 
@@ -551,7 +568,8 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi }) {
     case 'divider': return h(PartLine, { key, time: row.time })
     case 'user': return h(EarlierUser, { key, row })
     case 'answer': return h(AnsweredReply, { key, node: { data: row } })
-    case 'view': return h(WidgetCell, { key, sessionId, callId: row.callId, args: { title: row.title, view: row.view }, done: true, roster, actions })
+    case 'view': return h(CardBoundary, { key: `${sessionId}:view:${row.callId ?? key}` },
+      h(WidgetCell, { sessionId, callId: row.callId, args: { title: row.title, view: row.view }, done: true, roster, actions }))
     case 'bot': {
       const bubbles = h(Bubbles, { key, texts: row.texts, genui: row.genui, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE })
       const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[selfId] : undefined
@@ -899,7 +917,7 @@ function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content,
     stackReplies(replies).map(({ reply, index, texts, time, duration }) => {
       const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? 'gray' }
       if (reply.kind === 'view') {
-        return h('div', { key: `view-${reply.id ?? index}`, className: 'bt-group-view' }, h(DeliveredView, { title: reply.title, view: reply.view }))
+        return h('div', { key: `view-${reply.id ?? index}`, className: 'bt-group-view' }, h(CardBoundary, null, h(DeliveredView, { title: reply.title, view: reply.view })))
       }
       if (reply.kind === 'user') {
         return h('div', { key: `user-${index}`, className: 'bt-urow' }, h('div', { className: 'bt-ububble' },
@@ -993,7 +1011,7 @@ function useShownCards(actions, sessionId, callIds) {
   }, [sessionId, key])
 }
 
-function renderCall(call, { sessionId, eventSeq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks }) {
+function ToolCard({ call, env: { sessionId, eventSeq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks } }) {
   const tool = toolName(call)
   const done = call.kind === 'tool-result'
   const { text: arg, value: argValue } = toolArgs(call)
@@ -1105,5 +1123,5 @@ export function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCa
   useShownCards(actions, sessionId, drawn.filter(call => CARDS.has(toolName(call)) && call.callId).map(call => call.callId))
   if (drawn.length === 0) return null
   const env = { sessionId, eventSeq: root.seq, roster, actions, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages } }
-  return h(Fragment, null, drawn.map((call, index) => h(Fragment, { key: call.callId ?? index }, renderCall(call, env))))
+  return h(Fragment, null, drawn.map((call, index) => h(CardBoundary, { key: call.callId ?? index }, h(ToolCard, { call, env }))))
 }

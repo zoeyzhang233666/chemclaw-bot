@@ -17,6 +17,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   require: (name) => {
     const platform = {
       react: {
+        Component: class {},
         createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
         useState: initial => [initial, () => {}], useEffect: (run) => { effects.push(run) }, useRef: current => ({ current }),
         useLayoutEffect: () => {}, useMemo: make => make(), Fragment: 'fragment',
@@ -34,6 +35,7 @@ const { AssistantCell, TurnTailCell } = module.exports
 const expand = (node, names) => {
   if (Array.isArray(node)) return node.flatMap(child => expand(child, names))
   if (node === null || typeof node !== 'object') return node
+  if (node.type?.name === 'CardBoundary') return expand(node.children, names)
   if (names.includes(node.type?.name)) return expand(node.type({ ...node.props, children: node.children }), names)
   return { ...node, children: node.children.map(child => expand(child, names)) }
 }
