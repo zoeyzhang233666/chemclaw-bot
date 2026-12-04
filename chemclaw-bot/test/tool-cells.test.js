@@ -55,13 +55,20 @@ const mount = () => {
   effects = []
   return () => { for (const cleanup of cleanups) cleanup() }
 }
-const expand = (node) => {
+const expand = (node, boundaryErrors) => {
+  const child = value => expand(value, boundaryErrors)
   if (node === null || node === undefined || typeof node === 'boolean') return null
-  if (Array.isArray(node)) return node.map(expand)
+  if (Array.isArray(node)) return node.map(child)
   if (typeof node !== 'object') return node
-  if (node.type?.name === 'CardBoundary') return expand(node.props.children)
-  if (typeof node.type === 'function') return expand(node.type(node.props))
-  return { ...node, props: { ...node.props, children: expand(node.props.children) } }
+  if (node.type?.name === 'CardBoundary') {
+    try { return child(node.props.children) } catch (error) {
+      if (!boundaryErrors) throw error
+      boundaryErrors.push(error)
+      return null
+    }
+  }
+  if (typeof node.type === 'function') return child(node.type(node.props))
+  return { ...node, props: { ...node.props, children: child(node.props.children) } }
 }
 const text = (node) => {
   if (node === null || node === undefined) return ''
@@ -896,4 +903,39 @@ test('Classic view replay gives each native chart its own rendering boundary', (
   assert.equal(cards[1].type.name, 'CardBoundary')
   assert.notEqual(cards[0].props.key, cards[1].props.key)
   assert.equal(findAll(expand(cards), item => item.type === 'figure' && item.props['data-kind'] === 'bar').length, 2)
+})
+
+test('a bad Classic replay accessor is retried inside its own boundary', () => {
+  const view = { type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }] }
+  const good = call('show_view', 'good', { args: { title: 'Healthy chart', view }, content: 'The view is on screen.' })
+  let ready = false
+  const bad = { ...good, callId: 'bad', args: {
+    text() { if (!ready) throw new Error('Partial arguments unavailable'); return 'Recovered chart' },
+    value: () => view,
+  } }
+  const [failed, healthy] = ClassicNativeViews({
+    sessionId: 'classic', turn: { turn: 4 },
+    useClassicViewCalls: () => [{ root: bad }, { root: good }],
+    useRoster: select => select({ ready: true, byId: {}, roomsById: {}, exchangeTurns: {} }),
+    useSurface: select => select({ mode: 'agent' }), actions: {},
+  })
+  assert.equal(failed.type.name, 'CardBoundary')
+  assert.match(text(expand(healthy)), /Healthy chart/)
+  assert.throws(() => expand(failed), /Partial arguments unavailable/)
+  ready = true
+  assert.match(text(expand(failed)), /Recovered chart/)
+})
+
+test('malformed group reply metadata leaves a healthy chart in the same relay', () => {
+  const view = { type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }] }
+  const replies = [
+    { botId: { toString: null }, text: 'Malformed reply metadata' },
+    { kind: 'view', botId: 'writer', title: 'Healthy group chart', view },
+  ]
+  const errors = []
+  const tree = expand(ToolCell(props(call('group_relay', 'group', { content: { replies } }), { sessionId: 'room' })), errors)
+  effects = []
+  assert.equal(errors.length, 1)
+  assert.match(text(tree), /Healthy group chart/)
+  assert.equal(findAll(tree, item => item.type === 'svg' && item.props.className === 'bt-chart-svg').length, 1)
 })

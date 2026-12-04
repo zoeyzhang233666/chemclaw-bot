@@ -13,27 +13,51 @@ function displayView(title, blueprint) {
   return view.error === undefined && !view.interactive ? view : null
 }
 
+// Keep a failed replay candidate in its own slot. Retry re-reads only that
+// candidate, because its partial argument accessors can become readable later.
+function replayView(readView) {
+  try {
+    return readView()
+  } catch {
+    return { readView }
+  }
+}
+
 function collectViews(block, cards) {
+  if (!block || typeof block !== 'object') return
   if (block.kind === 'tool-result') {
     const name = toolName(block)
     const settled = !block.isError && !block.error && !block.meta?.stopped
     if (name === 'show_view') {
-      const args = toolArgs(block)
-      const shown = settled && contentText(block.content).trim() === 'The view is on screen.'
-      cards.set(block.callId, shown ? displayView(args.text('title'), args.value('view')) : null)
+      cards.set(block.callId, settled ? replayView(() => {
+        if (contentText(block.content).trim() !== 'The view is on screen.') return null
+        const args = toolArgs(block)
+        return displayView(args.text('title'), args.value('view'))
+      }) : null)
     } else if (name === 'group_relay' && settled) {
-      for (const [index, reply] of parseReplies(contentText(block.content)).replies.entries()) {
-        const key = `${block.callId}:${index}`
-        if (reply.kind === 'view') {
-          const view = displayView(reply.title, reply.view)
-          if (view) cards.set(key, view)
-        } else if (reply.kind === undefined && reply.botId && typeof reply.text === 'string' && hasGenuiFence(reply.text)) {
-          cards.set(key, { reply, source: `chemclaw-bot/group/${block.callId}`, eventSeq: block.seq, contentBlockIndex: index })
-        }
-      }
+      const readReplies = () => parseReplies(contentText(block.content)).replies
+      const replay = replayView(readReplies)
+      if (replay.readView) cards.set(`group:${block.callId}`, { readView: () => collectGroupViews(block, readReplies()) })
+      else for (const [key, view] of collectGroupViews(block, replay)) cards.set(key, view)
     }
   }
-  for (const child of block.subCalls ?? []) collectViews(child, cards)
+  if (Array.isArray(block.subCalls)) {
+    for (const child of block.subCalls) collectViews(child, cards)
+  }
+}
+
+function collectGroupViews(block, replies) {
+  return replies.flatMap((reply, index) => {
+    const key = `${block.callId}:${index}`
+    if (reply.kind === 'view') {
+      const view = replayView(() => displayView(reply.title, reply.view))
+      return view ? [[key, view]] : []
+    }
+    if (reply.kind === undefined && typeof reply.botId === 'string' && typeof reply.text === 'string' && hasGenuiFence(reply.text)) {
+      return [[key, { reply, source: `chemclaw-bot/group/${block.callId}`, eventSeq: block.seq, contentBlockIndex: index }]]
+    }
+    return []
+  })
 }
 
 function GroupGenuiReplay({ item, sessionId, useRoster, actions }) {
@@ -46,6 +70,18 @@ function GroupGenuiReplay({ item, sessionId, useRoster, actions }) {
   })
 }
 
+function NativeReplayCard({ item, sessionId, useRoster, actions }) {
+  const view = item.readView ? item.readView() : item
+  if (Array.isArray(view)) return renderReplays(view, { sessionId, useRoster, actions })
+  if (view === null) return null
+  return view.reply
+    ? h(GroupGenuiReplay, { item: view, sessionId, useRoster, actions })
+    : h('div', { className: 'bt-q-inline', 'data-classic-native-view': '' }, h(DeliveredView, view))
+}
+
+const renderReplays = (views, props) => views.map(([id, item]) =>
+  h(CardBoundary, { key: `${props.sessionId}:${id}` }, h(NativeReplayCard, { item, ...props })))
+
 export function ClassicNativeViews({ sessionId, turn, useClassicViewCalls, useRoster, useSurface, actions }) {
   const tools = useClassicViewCalls(String(turn.turn))
   const expertSurface = useSurface(state => groupsFor(state).conversation)
@@ -55,8 +91,6 @@ export function ClassicNativeViews({ sessionId, turn, useClassicViewCalls, useRo
   const cards = new Map()
   for (const { root } of tools) collectViews(root, cards)
   const views = [...cards].filter(([, view]) => view !== null)
-  if (views.length > 0) return views.map(([id, view]) => h(CardBoundary, { key: `${sessionId}:${id}` }, view.reply
-    ? h(GroupGenuiReplay, { item: view, sessionId, useRoster, actions })
-    : h('div', { className: 'bt-q-inline', 'data-classic-native-view': '' }, h(DeliveredView, view))))
+  if (views.length > 0) return renderReplays(views, { sessionId, useRoster, actions })
   return cards.size > 0 && !teamOwned ? h('p', { role: 'status', className: 'bt-view-muted' }, t('The native card could not be displayed.')) : null
 }

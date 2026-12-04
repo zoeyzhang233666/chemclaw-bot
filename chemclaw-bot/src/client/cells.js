@@ -872,6 +872,57 @@ function useLiveNote(actions, sessionId, id, entry) {
   }, [sessionId, id, key])
 }
 
+function GroupReplyCard({ reply, index, texts, time, duration, sessionId, eventSeq, callId, done, roster, room, actions, useUi }) {
+  const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? 'gray' }
+  if (reply.kind === 'view') {
+    return h('div', { className: 'bt-group-view' }, h(DeliveredView, { title: reply.title, view: reply.view }))
+  }
+  if (reply.kind === 'user') {
+    return h('div', { key: `user-${index}`, className: 'bt-urow' }, h('div', { className: 'bt-ububble' },
+      h(MarkdownText, { text: reply.text, labels: mdLabels(), variant: 'compact' }),
+      Number.isFinite(time) ? h('div', { className: 'bt-utime', title: clockLabel(time) }, messageClock(time)) : null))
+  }
+  if (reply.kind === 'failed') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event bt-event-error', role: 'status', title: [reply.code, reply.status, reply.text].filter(Boolean).join(' · ') },
+      t('{name} could not answer: {reason}', { name: bot.name, reason: failureLabel(reply.code, reply.text) }))
+  }
+  if (reply.kind === 'lookup') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' },
+      reply.text ? t('{name} looked up its own chat for “{text}”', { name: bot.name, text: reply.text }) : t('{name} looked up its own chat', { name: bot.name }))
+  }
+  if (reply.kind === 'missed') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t("{name} didn't answer in time", { name: bot.name }))
+  }
+  if (reply.kind === 'admin-passed') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' },
+      t('{name} did not answer or call anyone; call a member with @Name', { name: bot.name }))
+  }
+  if (reply.kind === 'paused') {
+    return h('div', { key: `paused-${index}`, className: 'bt-event' },
+      h('span', null, t('Paused after {count} Bot relays. Waiting: {names}', { count: reply.count, names: (reply.names ?? []).join(t(' and ')) })),
+      room?.paused?.length > 0 ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => actions.continueRoom(sessionId) }, t('Continue')) : null)
+  }
+  if (reply.kind === 'resumed') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t('{name} was cut off by a restart and picked its work back up', { name: bot.name }))
+  }
+  if (reply.kind === 'cut') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t('{name} was cut off by a restart again and stopped', { name: bot.name }))
+  }
+  if (reply.kind === 'approval' || reply.kind === 'working') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' },
+      h('button', { type: 'button', className: 'bt-event-whole', onClick: () => actions.showDetails(sessionId) },
+        h(BotMark, { bot, size: 16 }), h('span', { className: 'bt-event-name' }, t(reply.kind === 'working' ? '{name} started on it' : '{name} paused for your approval', { name: bot.name }))))
+  }
+  if (reply.kind === 'stopped') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t("You stopped {name}'s work", { name: bot.name }))
+  }
+  if (reply.kind === 'done') {
+    return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t('{name} finished its work', { name: bot.name }))
+  }
+  const genui = done ? texts.map((_, offset) => ({ source: `chemclaw-bot/group/${callId}`, threadId: sessionId, eventSeq, contentBlockIndex: index + offset })) : undefined
+  return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, genui, room, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : undefined, useUi, time, duration })
+}
+
 function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content, roster, actions, useUi, useWork }) {
   const [live, setLive] = useState({ replies: [], speaking: null, drafts: [] })
   useEffect(() => {
@@ -899,7 +950,7 @@ function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content,
   }
   // Members speak one at a time, so only the current speaker is typing. Skip a draft
   // whose text is already in replies so commit and poll never flash a duplicate.
-  const posted = new Set(replies.flatMap(reply => reply.text ? [`${reply.botId}\0${reply.text}`] : []))
+  const posted = new Set(replies.flatMap(reply => typeof reply.botId === 'string' && reply.text ? [`${reply.botId}\0${reply.text}`] : []))
   const drafts = done ? [] : (live.drafts ?? []).filter(draft => !posted.has(`${draft.botId}\0${draft.text}`))
   const preparing = !done && !live.speaking && replies.length === 0 && drafts.length === 0
   const pending = done || !live.speaking || drafts.some(draft => draft.botId === live.speaking) ? [] : [live.speaking]
@@ -914,55 +965,11 @@ function GroupReplies({ sessionId, eventSeq, callId, done, interrupted, content,
   const room = roster.roomsById[sessionId]
   return h('div', { className: 'bt-group-replies' },
     preparing ? h('div', { className: 'bt-activity', role: 'status' }, h(Shimmer, null, t('Preparing group reply…'))) : null,
-    stackReplies(replies).map(({ reply, index, texts, time, duration }) => {
-      const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? 'gray' }
-      if (reply.kind === 'view') {
-        return h('div', { key: `view-${reply.id ?? index}`, className: 'bt-group-view' }, h(CardBoundary, null, h(DeliveredView, { title: reply.title, view: reply.view })))
-      }
-      if (reply.kind === 'user') {
-        return h('div', { key: `user-${index}`, className: 'bt-urow' }, h('div', { className: 'bt-ububble' },
-          h(MarkdownText, { text: reply.text, labels: mdLabels(), variant: 'compact' }),
-          Number.isFinite(time) ? h('div', { className: 'bt-utime', title: clockLabel(time) }, messageClock(time)) : null))
-      }
-      if (reply.kind === 'failed') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event bt-event-error', role: 'status', title: [reply.code, reply.status, reply.text].filter(Boolean).join(' · ') },
-          t('{name} could not answer: {reason}', { name: bot.name, reason: failureLabel(reply.code, reply.text) }))
-      }
-      if (reply.kind === 'lookup') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' },
-          reply.text ? t('{name} looked up its own chat for “{text}”', { name: bot.name, text: reply.text }) : t('{name} looked up its own chat', { name: bot.name }))
-      }
-      if (reply.kind === 'missed') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t("{name} didn't answer in time", { name: bot.name }))
-      }
-      if (reply.kind === 'admin-passed') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' },
-          t('{name} did not answer or call anyone; call a member with @Name', { name: bot.name }))
-      }
-      if (reply.kind === 'paused') {
-        return h('div', { key: `paused-${index}`, className: 'bt-event' },
-          h('span', null, t('Paused after {count} Bot relays. Waiting: {names}', { count: reply.count, names: (reply.names ?? []).join(t(' and ')) })),
-          room?.paused?.length > 0 ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => actions.continueRoom(sessionId) }, t('Continue')) : null)
-      }
-      if (reply.kind === 'resumed') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t('{name} was cut off by a restart and picked its work back up', { name: bot.name }))
-      }
-      if (reply.kind === 'cut') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t('{name} was cut off by a restart again and stopped', { name: bot.name }))
-      }
-      if (reply.kind === 'approval' || reply.kind === 'working') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' },
-          h('button', { type: 'button', className: 'bt-event-whole', onClick: () => actions.showDetails(sessionId) },
-            h(BotMark, { bot, size: 16 }), h('span', { className: 'bt-event-name' }, t(reply.kind === 'working' ? '{name} started on it' : '{name} paused for your approval', { name: bot.name }))))
-      }
-      if (reply.kind === 'stopped') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t("You stopped {name}'s work", { name: bot.name }))
-      }
-      if (reply.kind === 'done') {
-        return h('div', { key: `${reply.botId}-${index}`, className: 'bt-event' }, t('{name} finished its work', { name: bot.name }))
-      }
-      const genui = done ? texts.map((_, offset) => ({ source: `chemclaw-bot/group/${callId}`, threadId: sessionId, eventSeq, contentBlockIndex: index + offset })) : undefined
-      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, genui, room, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : undefined, useUi, time, duration })
+    stackReplies(replies).map(item => {
+      const { reply, index } = item
+      const id = typeof reply.botId === 'string' ? reply.botId : ''
+      const key = reply.kind === 'view' ? `view-${typeof reply.id === 'string' ? reply.id : index}` : `${id}-${index}`
+      return h(CardBoundary, { key }, h(GroupReplyCard, { ...item, sessionId, eventSeq, callId, done, roster, room, actions, useUi }))
     }),
     drafts.map(draft => {
       const bot = roster.byId[draft.botId]
