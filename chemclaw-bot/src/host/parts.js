@@ -218,6 +218,24 @@ export function canonicalHeadings(note, names) {
   return lines.join('\n')
 }
 
+const INTERRUPTED_TOOL_HISTORY = 'INTERRUPTED_TOOL_HISTORY'
+const TOOL_HISTORY_ERRORS = [
+  /tool_use\W+ids?\W+(?:were\s+)?found\W+without\W+tool_result/i,
+  /unexpected\W+tool_use_id\W+found\W+in\W+tool_result/i,
+  /tool_use\W+blocks?\W+must\W+be\W+immediately\W+followed\W+by\W+tool_result/i,
+  /assistant\s+message\s+with\W+tool_calls\W+must\s+be\s+followed\s+by\s+tool\s+messages/i,
+  /DeepSeek Messages (?:tool calls need immediate results|history ends with unresolved tools|tool result has no matching call)/i,
+]
+
+export function isInterruptedToolHistory(failure) {
+  const status = failure?.status ?? failure?.statusCode
+  return ['INVALID_REQUEST', 'INVALID_REPLAY_STATE'].includes(failure?.code)
+    && (status === undefined || status === 400 || status === 422)
+    && typeof failure.message === 'string'
+    && !/\b(?:content[_ -](?:filter(?:_error)?|policy|moderation|blocked|refused)|safety[_ -](?:filter|policy|check)|responsibleaipolicyviolation|data[_ -]inspection[_ -]failed)\b/i.test(failure.message)
+    && TOOL_HISTORY_ERRORS.some(pattern => pattern.test(failure.message))
+}
+
 export function install(rt) {
   const { ctx, config, state } = rt
 
@@ -670,7 +688,8 @@ export function install(rt) {
     const lookup = room
       ? 'read_group_chat shows the group\'s latest messages, and read_own_chat your own chat.'
       : 'read_own_chat searches every part, reads around an anchor such as [part 2 #1234 · …], and shows the note that closed any earlier part.'
-    const reason = failed !== undefined ? `a request in the previous part kept failing (${failed})`
+    const reason = failed === INTERRUPTED_TOOL_HISTORY ? 'an earlier tool request could not be read in this conversation'
+      : failed !== undefined ? `a request in the previous part kept failing (${failed})`
       : overflow ? 'the previous part overflowed the model\'s window'
         : cutoff ? 'the previous part kept being cut off at the output limit'
         : folder !== undefined ? `your working folder changed to ${folder}` : 'the previous part grew long'
@@ -699,7 +718,8 @@ export function install(rt) {
       '## Latest messages (oldest first)',
       recent.length > 0 ? recent.join('\n') : '(none)',
       '',
-      !resume ? 'Every message above has had its answer. Nothing needs an answer now; wait for the next message.'
+      failed === INTERRUPTED_TOOL_HISTORY ? 'The failed turn is preserved in history. Do not repeat its tool actions or answer it again. Wait for a new request.'
+        : !resume ? 'Every message above has had its answer. Nothing needs an answer now; wait for the next message.'
         : bare ? `Your last turn could not finish because the model request kept failing, also in a fresh conversation with the latest messages carried over, so they are left out this time. First tell ${room ? 'the group' : 'the user'} in one short sentence that the last message could not be sent, and ask for it again.`
         : failed !== undefined ? room
           ? 'Your last turn could not finish because the model request kept failing. Go on with it now from the messages above, and first tell the group in one short sentence that the last message could not be sent as it was and you moved on to a fresh conversation, and write your reply to the group.'
@@ -1029,7 +1049,7 @@ export function install(rt) {
     // Bot's; from here on a change goes to the fresh one.
     const now = await freshRoute(bot, session)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute(bot, freshId, now)
-    if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
+    if (job.failed !== undefined && job.failed !== INTERRUPTED_TOOL_HISTORY) rescued.set(freshId, job.bare ? 'bare' : 'carried')
     job.moved = true
     const resume = job.resume || job.overflow
     // Then what the old part held: the stopped turn's input, then whatever waited. It
@@ -1184,6 +1204,17 @@ export function install(rt) {
 
   ctx.on('agent/request-error', async (payload, next) => {
     const failure = payload.failure
+    if (isInterruptedToolHistory(failure) && !payload.signal?.aborted) {
+      await rt.load()
+      const { agent } = payload
+      if (!rt.isBotSession(agent.id) || readOnly()) return next()
+      if (switches.has(agent.id) || !await rt.contextRecovery?.advance(agent.id)) return undefined
+      if (payload.signal?.aborted) return undefined
+      // Keep the failed turn visible. Retrying already-executed tool actions could
+      // repeat their side effects; only new or waiting input enters the fresh part.
+      startSwitch(agent, { hard: true, failed: INTERRUPTED_TOOL_HISTORY })
+      return undefined
+    }
     if (!STUCK_CODES.includes(failure?.code)) return next()
     const decided = await next()
     if (decided !== undefined || payload.signal?.aborted) return decided
