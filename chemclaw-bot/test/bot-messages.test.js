@@ -163,6 +163,9 @@ test('recognizes interrupted provider tool history, not generic errors', () => {
   assert.equal(isInterruptedToolHistory({
     code: 'INVALID_REPLAY_STATE', message: 'DeepSeek Messages history ends with unresolved tools',
   }), true)
+  assert.equal(isInterruptedToolHistory({
+    code: 'INVALID_REQUEST', message: 'DeepSeek Messages duplicate tool call id',
+  }), true)
   for (const failure of [
     { code: 'INVALID_REQUEST', status: 400, message: 'model name unsupported' },
     { code: 'INVALID_REQUEST', status: 429, message: "An assistant message with 'tool_calls' must be followed by tool messages" },
@@ -171,6 +174,33 @@ test('recognizes interrupted provider tool history, not generic errors', () => {
     { code: 'INVALID_REQUEST', status: 400, message: 'data_inspection_failed: quoted tool_use ids were found without tool_result' },
     undefined,
   ]) assert.equal(isInterruptedToolHistory(failure), false)
+})
+
+test('only ambiguous direct tool calls in the current assistant batch are denied', async t => {
+  const { ctx, agentOf, stop } = await start(team())
+  t.after(stop)
+  const agent = agentOf('b')
+  const standalone = agentOf('classic')
+  const observe = (who, content) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener(who.session, { type: 'assistant/message', data: { message: { content } } })
+    }
+  }
+  const tool = id => ({ type: 'tool-call', id, name: 'counter', arguments: '{}' })
+  const allow = () => Promise.resolve({ kind: 'allow' })
+  const admit = async (who, callId, extra = {}) => {
+    const decisions = await Promise.all((ctx.listeners.get('tools/pre-execute') ?? [])
+      .map(listener => listener({ agent: who, name: 'counter', callId, ...extra }, allow)))
+    return decisions.find(result => result.kind === 'deny')?.kind ?? 'allow'
+  }
+  observe(agent, [tool('duplicate'), tool('single'), tool('duplicate')])
+  observe(standalone, [tool('duplicate'), tool('duplicate')])
+  assert.deepEqual(await Promise.all([admit(agent, 'duplicate'), admit(agent, 'duplicate')]), ['deny', 'deny'])
+  assert.equal(await admit(agent, 'single'), 'allow')
+  assert.equal(await admit(agent, 'duplicate', { parent: {} }), 'allow')
+  assert.equal(await admit(standalone, 'duplicate'), 'allow')
+  observe(agent, [tool('duplicate')])
+  assert.equal(await admit(agent, 'duplicate'), 'allow')
 })
 
 test('interrupted tool history opens a clean part without replaying the failed turn', async t => {

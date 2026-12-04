@@ -224,7 +224,7 @@ const TOOL_HISTORY_ERRORS = [
   /unexpected\W+tool_use_id\W+found\W+in\W+tool_result/i,
   /tool_use\W+blocks?\W+must\W+be\W+immediately\W+followed\W+by\W+tool_result/i,
   /assistant\s+message\s+with\W+tool_calls\W+must\s+be\s+followed\s+by\s+tool\s+messages/i,
-  /DeepSeek Messages (?:tool calls need immediate results|history ends with unresolved tools|tool result has no matching call)/i,
+  /DeepSeek Messages (?:tool calls need immediate results|history ends with unresolved tools|tool result has no matching call|duplicate tool call id)/i,
 ]
 
 export function isInterruptedToolHistory(failure) {
@@ -1201,6 +1201,30 @@ export function install(rt) {
       rt.warn('chemclaw-bot: %s did not move to its working folder: %s', rt.botOf(botId)?.name ?? botId, error)
     }
   }
+
+  // DSH commits the assistant message before dispatching its direct tool calls.
+  // Reject every occurrence of a repeated ID in that batch, including the first,
+  // so even exclusive or parallel dispatch cannot execute the ambiguous call.
+  const duplicateCalls = new WeakMap()
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start' || event.type === 'turn/end') duplicateCalls.delete(session)
+    if (event.type !== 'assistant/message') return
+    const seen = new Set()
+    const repeated = new Set()
+    for (const block of event.data?.message?.content ?? []) {
+      if (block.type !== 'tool-call') continue
+      if (seen.has(block.id)) repeated.add(block.id)
+      seen.add(block.id)
+    }
+    if (repeated.size > 0) duplicateCalls.set(session, repeated)
+    else duplicateCalls.delete(session)
+  })
+  ctx.on('tools/pre-execute', (exec, next) => {
+    const agent = exec.agent
+    if (!agent || exec.parent !== undefined || !rt.isBotSession(agent.id)) return next()
+    if (!duplicateCalls.get(agent.session)?.has(exec.callId)) return next()
+    return Promise.resolve({ kind: 'deny', reason: 'The model requested this tool call ID more than once. The repeated calls were not executed.' })
+  }, { prepend: true })
 
   ctx.on('agent/request-error', async (payload, next) => {
     const failure = payload.failure

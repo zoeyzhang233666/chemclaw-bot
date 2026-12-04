@@ -105,6 +105,8 @@ test('apply registers listeners, tools, and effects in a fixed order', (t) => {
     'on agent/created',
     'on agent/pre-step (prepend)',
     'on system-prompt/assemble (prepend)',
+    'on session/event',
+    'on tools/pre-execute (prepend)',
     'on agent/request-error (prepend)',
     'on agent/request-error (prepend)',
     'effect chemclaw-bot: hand on input kept in earlier parts',
