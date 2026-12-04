@@ -508,28 +508,43 @@ export function install(rt) {
     const done = new Promise((resolve) => {
       let timer
       let grace
+      let reportDeadline
+      const abort = () => finish(null)
       const finish = (value) => {
         clearTimeout(timer)
         clearTimeout(grace)
+        clearTimeout(reportDeadline)
+        signal.removeEventListener('abort', abort)
         rt.roomWaiters.delete(exchangeId)
         resolve(value)
       }
       const touch = () => {
+        if (reportDeadline !== undefined) return
         clearTimeout(timer)
         timer = setTimeout(() => finish({ missed: true }), ROOM_REPLY_TIMEOUT_MS)
       }
-      const work = () => { grace ??= setTimeout(() => finish({ working: true }), ROOM_WORK_GRACE_MS) }
+      const work = () => {
+        if (reportDeadline === undefined) grace ??= setTimeout(() => finish({ working: true }), ROOM_WORK_GRACE_MS)
+      }
+      const approval = () => {
+        if (reportDeadline === undefined) finish({ approval: true })
+      }
       const retry = () => {
         const speaking = round.slots.findIndex(slot => slot.id === member.id && slot.status === 'speaking')
         if (speaking < 0) return
-        const hasSiblingResult = round.replies.some(reply => reply.kind === undefined && reply.botId !== member.id)
+        if (round.reportBack) {
+          // A report closes the poster's work. Keep this expert attached until
+          // its result, failure, or the reply deadline, even if a
+          // later retry starts a tool or waits for approval.
+          clearTimeout(timer)
+          clearTimeout(grace)
+          reportDeadline ??= setTimeout(() => finish({ missed: true }), ROOM_REPLY_TIMEOUT_MS)
+          return
+        }
         const hasEligibleSibling = round.slots.slice(speaking + 1).some(slot =>
           slot.id !== member.id && slot.status === 'waiting' && room.members.includes(slot.id)
           && (slot.origin !== 'bot' || (room.relays ?? 0) < relayLimit(room)))
-        // A provider backoff must not delay a sibling's turn or an available report.
-        // Keep a lone speaker attached to its round so its result is still reported
-        // normally. DSH owns the retry; the existing late-reply path owns the result.
-        if (hasSiblingResult || hasEligibleSibling) finish({ working: true })
+        if (hasEligibleSibling) finish({ working: true })
       }
       const say = (raw) => {
         const step = stripOwnName(member.name, raw)
@@ -537,8 +552,8 @@ export function install(rt) {
         return queuedReplies.enqueue(step)
       }
       touch()
-      rt.roomWaiters.set(exchangeId, { sessionId, botId: member.id, roomId: room.id, resolve: finish, fail: failure => finish({ failure }), touch, work, retry, say, approval: () => finish({ approval: true }) })
-      signal.addEventListener('abort', () => finish(null), { once: true })
+      rt.roomWaiters.set(exchangeId, { sessionId, botId: member.id, roomId: room.id, resolve: finish, fail: failure => finish({ failure }), touch, work, retry, say, approval })
+      signal.addEventListener('abort', abort, { once: true })
     })
     try {
       const skillNames = [...new Set((round.skillRequests ?? []).filter(request => request.executor === member.id).flatMap(request => request.names))]
@@ -908,6 +923,7 @@ export function install(rt) {
         roomId: room.id,
         members: room.members,
         startSeq,
+        reportBack: posts.some(post => post.reportBack && rt.botOf(post.botId)),
         skillRequests: posts.flatMap(post => post.skillRequest ? [post.skillRequest] : []),
         ...(opener.kickoff ? { kickoff: true } : {}),
         ...(references.length > 0 ? { references, shown: [] } : {}),
@@ -1322,11 +1338,14 @@ export function install(rt) {
     const lines = round.replies.filter(reply => reply.kind === undefined).map(reply => `${reply.name}: ${reply.text}`)
     const waiting = round.replies.filter(reply => reply.kind === 'approval').map(reply => reply.name)
     const working = round.replies.filter(reply => reply.kind === 'working').map(reply => reply.name)
+    const missed = round.replies.filter(reply => reply.kind === 'missed').map(reply => reply.name)
+    const passed = round.passed.filter(name => !missed.includes(name))
     const text = [
       lines.length > 0 ? `Replies to your post (oldest first):\n${lines.join('\n')}` : 'Nobody replied to your post.',
       working.length > 0 ? `Still working on it: ${working.join(', ')}. Each posts its result in the group when done, not to you; read_group_chat shows it.` : '',
       waiting.length > 0 ? `Waiting for the user's approval: ${waiting.join(', ')}. What they say afterwards is posted in the group, not sent to you; read_group_chat shows it.` : '',
-      round.passed.length > 0 ? `Stayed silent: ${round.passed.join(', ')}.` : '',
+      missed.length > 0 ? `No result by the reply deadline: ${missed.join(', ')}. The report is incomplete for those members.` : '',
+      passed.length > 0 ? `Stayed silent: ${passed.join(', ')}.` : '',
       round.failed.length > 0 ? `Could not answer because their model call failed: ${round.replies.filter(reply => reply.kind === 'failed').map(reply => `${reply.name} (${failureLine({ code: reply.code, status: reply.status, message: reply.text })})`).join(', ')}.` : '',
     ].filter(Boolean).join('\n\n')
     // Replies the poster waited for go on with the work it posted for.
