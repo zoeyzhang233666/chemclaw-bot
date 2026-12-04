@@ -10,6 +10,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "export { ToolCell, TriggerCell, callTree, stackReplies } from './src/client/cells.js'",
+      "export { ClassicNativeViews } from './src/client/classic-native-view.js'",
       "export { QuestionDock } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
       "export { ComputerApprovalDock } from './src/client/computer.js'",
@@ -46,7 +47,7 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { ToolCell, TriggerCell, callTree, stackReplies, QuestionDock, SecretDock, ComputerApprovalDock, countCards } = module.exports
+const { ToolCell, TriggerCell, callTree, stackReplies, ClassicNativeViews, QuestionDock, SecretDock, ComputerApprovalDock, countCards } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -879,4 +880,20 @@ test('completed group answers render persisted views and keep separate message b
   assert.deepEqual(stackReplies(replies).length, 3)
   const reloaded = show(call('group_relay', 'completed-chart', { content: JSON.stringify({ replies }) }), { sessionId: 'room' })
   assert.equal(findAll(reloaded, item => item.props.className === 'bt-chart').length, 1)
+})
+
+test('Classic view replay gives each native chart its own rendering boundary', () => {
+  const view = { type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }] }
+  const viewCall = title => ({ root: call('show_view', title, { args: { title, view }, content: 'The view is on screen.' }) })
+  const cards = ClassicNativeViews({
+    sessionId: 'classic', turn: { turn: 4 },
+    useClassicViewCalls: () => [viewCall('First chart'), viewCall('Second chart')],
+    useRoster: select => select({ ready: true, byId: {}, roomsById: {}, exchangeTurns: {} }),
+    useSurface: select => select({ mode: 'agent' }), actions: {},
+  })
+  assert.equal(cards.length, 2)
+  assert.equal(cards[0].type.name, 'CardBoundary')
+  assert.equal(cards[1].type.name, 'CardBoundary')
+  assert.notEqual(cards[0].props.key, cards[1].props.key)
+  assert.equal(findAll(expand(cards), item => item.type === 'figure' && item.props['data-kind'] === 'bar').length, 2)
 })
