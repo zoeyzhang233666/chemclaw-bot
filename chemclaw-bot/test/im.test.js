@@ -565,6 +565,7 @@ test('IM uploads workspace pictures once and sends repeated prose once per turn 
   await dm(s, 'u1', 'reply again')
   s.imTurn()
   say(statement)
+  for (let index = 0; index < 40 && s.fake.sent.filter(entry => entry.text === statement).length < 2; index++) await s.flush()
   assert.equal(s.fake.sent.filter(entry => entry.text === statement).length, 2)
 })
 
