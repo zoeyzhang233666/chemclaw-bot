@@ -31,6 +31,7 @@ import { mixedOverlayRequested } from './market-quote-intent.js'
 import { failureLine } from './turns.js'
 import { createOrderedGroupPostQueue, publishSavedGroupReply } from './group-post-queue.js'
 import { createGroupPersistenceGate } from './group-persistence-gate.js'
+import { recallToolResults } from './chat-tool-history.js'
 
 const ROOM_LOG_MAX = 60
 const ROOM_FIRST_LOOK = 12
@@ -954,7 +955,9 @@ export function install(rt) {
     parameters: {
       query: { type: 'string', description: 'Words to look for in every part, separated by spaces. A message must have all of them; when none has, those with the most are shown. Omit for the latest messages' },
       around: { type: 'string', description: 'An anchor from an earlier result, such as "part 2 #1234": shows that message in full and the messages just before and after it' },
-      part: { type: 'integer', description: 'Number of an earlier part: shows the handoff note you wrote when it ended' },
+      part: { type: 'integer', description: 'Earlier part for its handoff note, or a part to search with view tools' },
+      view: { type: 'string', enum: ['messages', 'tools'], description: 'In direct chat only, tools recalls earlier public PubChem results. Query narrows the results.' },
+      tool: { type: 'string', description: 'With view tools, exact tool name to look for' },
     },
     output,
     async execute(args, exec) {
@@ -969,6 +972,11 @@ export function install(rt) {
       const around = String(args.around ?? '').trim().slice(0, 40)
       const parts = rt.partsOf(botId)
       const number = Number.isInteger(args.part) ? args.part : undefined
+      if (args.view === 'tools') {
+        if (owner !== undefined || rt.chatOwners.get(id) !== botId) return 'Saved tool results can only be recalled in your direct chat with the user.'
+        if (around !== '') return 'Use query, tool or part to narrow a saved tool search.'
+        return recallToolResults(rt, parts, { askingId: id, query, tool: String(args.tool ?? '').trim().slice(0, 80), part: number, signal: exec.signal })
+      }
       if (room !== undefined && member !== undefined) {
         ensureRoomLog(room)
         const text = query !== '' ? query : around !== '' ? `around ${around}` : number !== undefined ? `part ${number}` : ''
