@@ -63,7 +63,38 @@ try {
     await controller.prompt({ sessionId, requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text: 'Explain volatility briefly' }] }, AbortSignal.timeout(30_000))
     writeFileSync(join(home, 'native-fixture.json'), JSON.stringify({ sessionId, title }))
   }
-  if (inspectUi) {
+  if (process.argv.includes('--prompt-budget')) {
+    const controller = running.ctx.sessionController
+    const provider = (await controller.modelCatalog()).groups.find(group => group.models.some(model => model.id === 'deepseek-v4.1-flash'))
+    if (!provider) throw new Error('The isolated mock model is unavailable')
+    const mockLog = join(home, 'mock.jsonl')
+    const logs = () => existsSync(mockLog) ? readFileSync(mockLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []
+    const cases = ['你好', 'Explain volatility briefly', '纯碱最近一个月现货价格', '视图图表', 'GenUI check timeline']
+    const rows = []
+    for (const [i, text] of cases.entries()) {
+      const cwd = join(home, 'prompt-budget', String(i))
+      mkdirSync(cwd, { recursive: true })
+      const { sessionId } = await controller.create({ cwd, sessionId: `session-${randomUUID()}`, agentPreset: 'standard' })
+      await controller.selectModel({ sessionId, provider: provider.id, model: 'deepseek-v4.1-flash' })
+      const start = logs().length
+      await controller.prompt({ sessionId, requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text }] }, AbortSignal.timeout(30_000))
+      const deadline = Date.now() + 40_000
+      let turns = []
+      let settled = false
+      while (Date.now() < deadline) {
+        turns = logs().slice(start)
+        const agent = running.ctx.get('agents')?.get(sessionId)
+        if (turns.length > 0 && agent?.status === 'idle') { settled = true; break }
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      if (!settled) throw new Error(`The mock turn did not settle for ${text}: ${turns.length} captured requests`)
+      rows.push({ text, calls: turns.length, firstInputChars: turns[0].inputChars, firstSystemChars: turns[0].systemChars,
+        firstToolsChars: turns[0].toolsChars, toolHash: turns[0].tools,
+        totalInputChars: turns.reduce((n, row) => n + row.inputChars, 0) })
+    }
+    writeFileSync(join(home, 'prompt-budget.json'), JSON.stringify(rows, null, 2) + '\n')
+    console.log(JSON.stringify(rows, null, 2))
+  } else if (inspectUi) {
     console.log(`Isolated skill UI bench ready on port ${webPort}; create its stop file to finish.`)
     await new Promise(done => { const timer = setInterval(() => { if (existsSync(join(home, 'stop'))) { clearInterval(timer); done() } }, 250) })
   } else {
