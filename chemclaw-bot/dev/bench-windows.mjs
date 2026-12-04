@@ -67,7 +67,8 @@ try {
     console.log(`Isolated skill UI bench ready on port ${webPort}; create its stop file to finish.`)
     await new Promise(done => { const timer = setInterval(() => { if (existsSync(join(home, 'stop'))) { clearInterval(timer); done() } }, 250) })
   } else {
-    const check = process.argv.includes('--chart-check') ? 'dev/chart-integration-check.mjs'
+    const check = process.argv.includes('--feature-pack-check') ? 'dev/feature-pack-check.mjs'
+      : process.argv.includes('--chart-check') ? 'dev/chart-integration-check.mjs'
       : process.argv.includes('--completion-check') ? 'dev/completion-check.mjs' : 'dev/smoke.mjs'
     const result = await new Promise(resolve => { const smoke = spawn(process.execPath, [join(plugin, check), name, String(webPort)], { env: process.env, stdio: 'inherit', windowsHide: true }); smoke.once('exit', resolve) })
     process.exitCode = result ?? 1

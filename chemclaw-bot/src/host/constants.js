@@ -73,7 +73,7 @@ export const TEAM_TOOLS = [
   'browser_press', 'browser_tabs', 'browser_scroll', 'browser_back', 'browser_screenshot',
   'browser_upload', 'browser_handoff', 'browser_resume', 'browser_task',
   'list_capabilities', 'save_capability', 'delete_capability',
-  'attach_capability', 'detach_capability',
+  'attach_capability', 'detach_capability', 'use_pack', 'drop_pack',
   'list_scenarios', 'activate_scenario',
   'chem_public_query', 'chem_futures_history', 'chem_stock_history', 'chem_deliver', 'chem_write_webpage',
 ]

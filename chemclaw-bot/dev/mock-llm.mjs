@@ -227,6 +227,19 @@ function decide(body) {
   const result = fresh ? undefined : blocks.find(block => block.type === 'tool_result')
   const activityAt = messages.findLastIndex(message => message.role === 'user' && !isResults(message))
   const activity = activityAt >= 0 ? textOf(messages[activityAt].content) : ''
+  if (process.env.MOCK_FEATURE_PACK === '1' && /^(?:pack-fixture-echo|pack-fixture-drop)$/.test(activity.trim())) {
+    const priorCalls = messages.slice(activityAt + 1).flatMap(m => Array.isArray(m.content) ? m.content : [])
+      .filter(block => block.type === 'tool_use').map(block => block.name)
+    const echoTool = 'mcp__catalog-fixture__echo'
+    if (activity.trim() === 'pack-fixture-drop') {
+      return tools.has('drop_pack') && !priorCalls.includes('drop_pack')
+        ? [tool('drop_pack', { name: 'catalog-fixture' })] : [text('Fixture drop finished.')]
+    }
+    if (priorCalls.includes(echoTool)) return [text('Fixture echo result: ' + textOf(result?.content))]
+    if (tools.has(echoTool)) return [tool(echoTool, { text: 'fixture-round-trip' })]
+    if (tools.has('use_pack') && !priorCalls.includes('use_pack')) return [tool('use_pack', { name: 'catalog-fixture' })]
+    return [text('Fixture echo unavailable.')]
+  }
   const previousQuestion = () => messages.slice(0, activityAt).findLast(message => message.role === 'user' && !isResults(message)
     && !textOf(message.content).startsWith('[chemclaw-visual-delivery'))
   const isCorrection = activity.startsWith('[chemclaw-visual-delivery')

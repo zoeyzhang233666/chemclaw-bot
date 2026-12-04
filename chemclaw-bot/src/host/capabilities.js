@@ -1,4 +1,5 @@
 ﻿import { createHash } from 'node:crypto'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { encodeUrlComponent } from './secrets.js'
 import { own } from './store.js'
 import { join } from 'node:path'
@@ -61,6 +62,10 @@ export function install(rt) {
   // Mounted fibers live in each Agent's own context, so they outlive this plugin unless
   // its cleanup disposes them; a strong map keeps them reachable for that.
   const mounts = new Map()
+  const catalogLoads = new WeakMap()
+  const catalogDrops = new WeakSet()
+  const catalogInFlight = new WeakMap()
+  const catalogSections = new WeakMap()
   // One reconcile chain per Agent: a slow MCP server holds up only its own Agent.
   const chains = new WeakMap()
   const queued = new WeakSet()
@@ -84,10 +89,10 @@ export function install(rt) {
   }
   const allowedToEdit = (item, botId) => rt.isMain(botId) || item.createdBy === botId
   const usedByOthers = (name, botId) => Object.values(state.bots).some(bot => bot.id !== botId
-    && (bot.capabilities ?? []).some((attached) => {
+    && (bot.catalogMcp === name || (bot.capabilities ?? []).some((attached) => {
       const item = own(library(), attached)
       return attached === name || (item?.kind === 'pack' && (item.items ?? []).includes(name))
-    }))
+    })))
   // A creator that is not a Main Bot could otherwise rewrite what a Main Bot runs.
   const editCheck = (item, botId, verb) => {
     if (!allowedToEdit(item, botId)) throw new Error(`Only ${item.createdBy ? 'its creator or a Main Bot' : 'a Main Bot'} can ${verb} ${item.name}.`)
@@ -177,7 +182,10 @@ export function install(rt) {
     delete items[item.name]
     if (item.kind === 'skill') { state.removedSkills ??= []; if (!state.removedSkills.includes(item.name)) state.removedSkills.push(item.name) }
     for (const pack of Object.values(items)) if (pack.kind === 'pack') pack.items = (pack.items ?? []).filter(child => child !== item.name)
-    for (const bot of Object.values(state.bots)) bot.capabilities = (bot.capabilities ?? []).filter(attached => attached !== item.name)
+    for (const bot of Object.values(state.bots)) {
+      bot.capabilities = (bot.capabilities ?? []).filter(attached => attached !== item.name)
+      if (bot.catalogMcp === item.name) delete bot.catalogMcp
+    }
     await rt.save()
     if (item.directory) await rm(managedSkillPath(rt.home, item.directory), { recursive: true, force: true })
     return true
@@ -199,6 +207,9 @@ export function install(rt) {
   const setAttached = async (bot, name, attached) => {
     bot.capabilities ??= []
     const wasEmpty = bot.capabilities.length === 0
+    if (attached && bot.catalogMcp && expandCapabilityNames([name], library()).has(bot.catalogMcp)) {
+      throw new Error('Remove this MCP from the catalog before attaching it always-on.')
+    }
     if (attached && !bot.capabilities.includes(name)) bot.capabilities.push(name)
     if (!attached) bot.capabilities = bot.capabilities.filter(entry => entry !== name)
     await rt.save()
@@ -316,9 +327,10 @@ export function install(rt) {
   const disposeMount = async mount => {
     if (mount?.fiber) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
   }
-  const mountOne = async (agent, bot, agentMounts, name) => {
+  const mountOne = async (agent, bot, agentMounts, name, wanted = () => true) => {
     const sessionId = agent.session.id
     const item = own(library(), name)
+    if (!item) return
     const drop = async () => {
       await disposeMount(agentMounts.get(name))
       agentMounts.delete(name)
@@ -368,11 +380,11 @@ export function install(rt) {
           },
         }
         : await loadMcpPlugin()
-      if (stopped) return
+      if (stopped || !wanted()) return
       const fiber = item.kind === 'skill' ? agent.ctx.plugin(plugin) : agent.ctx.plugin(plugin, config)
       agentMounts.set(name, { key, fiber })
       await fiber.await()
-      if (stopped || agents.get(sessionId)?.deref() !== agent) return
+      if (stopped || agents.get(sessionId)?.deref() !== agent || !wanted()) { await drop(); return }
       statusSet(bot.id, name, sessionId, { state: 'ready' })
     } catch (error) {
       await drop()
@@ -383,6 +395,11 @@ export function install(rt) {
   const reconcileAgent = async (agent, bot) => {
     const sessionId = agent.session.id
     const desired = bot ? expandCapabilityNames(bot.capabilities, library()) : new Set()
+    const always = new Set(desired)
+    const optIn = catalogItem(sessionId)
+    const activeName = catalogLoads.get(agent)?.name
+    if (activeName && optIn?.name === activeName) desired.add(activeName)
+    else if (activeName) catalogLoads.delete(agent)
     const agentMounts = mounts.get(agent) ?? new Map()
     if (desired.size > 0) mounts.set(agent, agentMounts)
     if (bot) {
@@ -397,7 +414,8 @@ export function install(rt) {
       await disposeMount(mount)
       agentMounts.delete(name)
     }
-    await Promise.all([...desired].map(name => mountOne(agent, bot, agentMounts, name)))
+    await Promise.all([...desired].map(name => mountOne(agent, bot, agentMounts, name, always.has(name) ? undefined
+      : () => catalogLoads.get(agent)?.name === name && catalogItem(sessionId)?.name === name && agents.get(sessionId)?.deref() === agent)))
     if (agentMounts.size === 0 && mounts.get(agent) === agentMounts) mounts.delete(agent)
   }
   const botOfSession = sessionId => (rt.isBotSession(sessionId) ? rt.botOf(rt.selfOf(sessionId)) : undefined)
@@ -569,10 +587,132 @@ export function install(rt) {
       if (!bot) throw new Error('Unknown Bot')
       const name = String(body.name ?? '')
       if (!own(library(), name)) throw new Error(`No capability named ${name}.`)
+      if (body.mode === 'catalog') return setCatalogMcp(bot, name, body.attached === true)
       return setAttached(bot, name, body.attached === true)
     }
     throw new Error('Unknown capability operation.')
   }
+  // A single custom MCP per Bot, configured only by the same user-facing host
+  // endpoint that already manages always-on attachments. The model can't grant it.
+  const catalogItem = sessionId => {
+    const bot = botOfSession(sessionId)
+    if (!bot || typeof bot.catalogMcp !== 'string') return undefined
+    const item = own(library(), bot.catalogMcp)
+    if ((bot.capabilities ?? []).some(name => name === item?.name || own(library(), name)?.items?.includes(item?.name))) return undefined
+    return item?.kind === 'mcp' && !rt.connectorOwns?.(item.name, item.url) ? item : undefined
+  }
+  async function setCatalogMcp(bot, name, attached) {
+    const item = own(library(), name)
+    if (item?.kind !== 'mcp' || rt.connectorOwns?.(name, item.url)) throw new Error('Only a custom MCP can be added to the pilot catalog.')
+    const previous = bot.catalogMcp
+    if (attached && previous && previous !== name) throw new Error('Remove the existing catalog MCP before choosing another.')
+    if (attached && expandCapabilityNames(bot.capabilities, library()).has(name)) throw new Error('Detach this always-on MCP before adding it to the catalog.')
+    if (!attached && previous !== name) return { catalog: previous ?? null }
+    if (attached) bot.catalogMcp = name
+    else delete bot.catalogMcp
+    try {
+      await rt.save({ required: true })
+    } catch (error) {
+      if (bot.catalogMcp !== (attached ? name : undefined)) throw error
+      if (previous) bot.catalogMcp = previous
+      else delete bot.catalogMcp
+      throw error
+    }
+    void scheduleReconcile()
+    return { catalog: bot.catalogMcp ?? null }
+  }
+
+  ctx.effect(() => ctx.systemPrompt.section({
+    name: 'chemclaw-feature-pack', order: 10310, interpolate: false,
+    text: ({ agent } = {}) => {
+      if (!agent) return ''
+      if (catalogSections.has(agent)) return catalogSections.get(agent)
+      const item = catalogItem(agent.session?.id ?? agent.id)
+      if (!item) return ''
+      const summary = String(item.description || 'Custom MCP server').replace(/\s+/g, ' ').trim().slice(0, 120)
+      const section = `# Feature packs\n- ${item.name}: ${summary}\nCall use_pack when the task needs this capability.`
+      catalogSections.set(agent, section)
+      return section
+    },
+  }), 'chemclaw-bot: feature pack index')
+
+  function stopCatalogMount(agent, sessionId, name) {
+    catalogLoads.delete(agent)
+    const agentMounts = mounts.get(agent)
+    const mounted = agentMounts?.get(name)
+    if (mounted && !expandCapabilityNames(botOfSession(sessionId)?.capabilities, library()).has(name)) {
+      agentMounts.delete(name)
+      void disposeMount(mounted)
+    }
+    void reconcileOne(agent)
+  }
+  for (const name of ['use_pack', 'drop_pack']) {
+    ctx.effect(() => ctx.tools.register(defineTool({
+      name,
+      description: name === 'use_pack' ? 'Load the catalog MCP for this conversation. Its tools appear at the next step.' : 'Unload the catalog MCP after this turn.',
+      parameters: { name: { type: 'string', required: true, description: 'Exact feature pack name from your catalog' } },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+      async execute(args, { agent }) {
+        await rt.load()
+        writeCheck()
+        const sessionId = agent?.session?.id
+        const bot = botOfSession(sessionId)
+        const item = catalogItem(sessionId)
+        if (!agent?.ctx || !bot || !item || args.name !== item.name) throw new Error('This feature pack is not in your catalog.')
+        if (name === 'drop_pack') {
+          if (catalogLoads.get(agent)?.name !== item.name) return 'This feature pack is not loaded.'
+          catalogDrops.add(agent)
+          return 'This feature pack will unload after this turn.'
+        }
+        trackAgent(agent)
+        catalogDrops.delete(agent)
+        if (expandCapabilityNames(bot.capabilities, library()).has(item.name)) return 'This MCP is already always on.'
+        const existing = catalogInFlight.get(agent)
+        if (existing?.name === item.name) return existing.run
+        const ticket = { name: item.name }
+        catalogLoads.set(agent, ticket)
+        ticket.run = (async () => {
+          let timer
+          let ready = false
+          try {
+            ready = await Promise.race([
+              loadInputs().then(() => reconcileOne(agent)).then(() => true),
+              new Promise(resolve => { timer = setTimeout(resolve, rt.capabilityEnsureTimeoutMs ?? ENSURE_TIMEOUT_MS, false) }),
+            ])
+          } catch {
+            return 'Feature pack could not be loaded.'
+          } finally {
+            clearTimeout(timer)
+            if (!ready && catalogLoads.get(agent) === ticket) stopCatalogMount(agent, sessionId, item.name)
+          }
+          if (ready && (catalogLoads.get(agent) !== ticket || catalogItem(sessionId)?.name !== item.name)) return 'Feature pack is no longer available.'
+          const status = sessionStatuses.get(bot.id)?.get(item.name)?.get(sessionId)
+          if (ready && status?.state === 'ready') return 'Feature pack ready. Its tools are available at the next step.'
+          if (ready && status?.state === 'needs-approval') {
+            catalogLoads.delete(agent)
+            return 'Feature pack needs user approval.'
+          }
+          if (ready) stopCatalogMount(agent, sessionId, item.name)
+          return ready ? 'Feature pack could not be loaded.' : 'Feature pack loading timed out.'
+        })()
+        catalogInFlight.set(agent, ticket)
+        return ticket.run.finally(() => {
+          if (catalogInFlight.get(agent) === ticket) catalogInFlight.delete(agent)
+        })
+      },
+    }), { when: ({ agent }) => !!catalogItem(agent?.session?.id ?? agent?.id) }), 'chemclaw-bot: ' + name)
+  }
+  ctx.on('session/event', async function finishCatalogMcp(session, event) {
+    if (event.type !== 'turn/start' && event.type !== 'turn/end') return
+    const agent = agents.get(session.id)?.deref()
+    if (!agent) return
+    catalogSections.delete(agent)
+    if (event.type === 'turn/end' && catalogDrops.delete(agent)) {
+      catalogLoads.delete(agent)
+      await reconcileOne(agent)
+    }
+  })
+
   const secretsChanged = rt.secretsChanged
   rt.secretsChanged = () => {
     secretsChanged?.()
