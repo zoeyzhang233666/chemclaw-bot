@@ -1,415 +1,89 @@
-name: Release
-
-# Releases chemclaw-bot: attach the npm pack .tgz and ChemClaw desktop installers to the
-# GitHub release. Windows updates from latest.yml; macOS opens the release page for a manual download.
-#
-# npm Trusted Publishing (optional): set repository variable ENABLE_NPM_PUBLISH=true after
-# configuring Trusted Publisher on npmjs.com for package chemclaw-bot → GitHub Actions,
-# owner zoeyzhang233666, repository chemclaw-bot, workflow release.yml, no environment.
-# Until then the Publish step is skipped; the .tgz is still attached to the release.
-#
-# The release tag must be v<version in chemclaw-bot/package.json> and must point at a commit on
-# main. A version with a pre-release part (0.2.0-rc.1) goes to the npm tag "next".
+name: Validate v0.4.0 to v0.4.1 (Windows runner)
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Run every check and pack the package, but do not publish
+        description: Validate upgrade without publishing
         type: boolean
         default: true
       benchmark_mac_zip:
-        description: Compare macOS ZIP compression time and size (dry run only)
+        description: Leave unchecked for the Windows upgrade check
         type: boolean
         default: false
 
 permissions:
-  # write: attach the package file to the release.
-  contents: write
-  id-token: write
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+  contents: read
+  actions: read
 
 jobs:
-  market-runtime:
-    name: Bundle market data (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: win32-x64, runner: windows-latest }
-          - { target: darwin-arm64, runner: macos-latest }
-          - { target: darwin-x64, runner: macos-26-intel }
-          - { target: linux-x64, runner: ubuntu-latest }
-    defaults:
-      run:
-        working-directory: chemclaw-bot
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: chemclaw-bot/package-lock.json
-      - run: npm ci --no-fund --no-audit
-      - run: npm run runtime:bundle
-      - uses: actions/upload-artifact@v4
-        with:
-          name: market-runtime-${{ matrix.target }}
-          path: chemclaw-bot/runtime/bundled/*
-          if-no-files-found: error
-          compression-level: 0
-
-  publish:
-    name: Check and publish
-    runs-on: ubuntu-latest
-    needs: market-runtime
-    timeout-minutes: 20
-    outputs:
-      tag: ${{ steps.release.outputs.tag }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: chemclaw-bot
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-          cache: npm
-          cache-dependency-path: chemclaw-bot/package-lock.json
-      # Trusted Publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@11.6.2 --no-fund --no-audit
-
-      - name: Check the tag and the branch
-        id: release
-        env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          TAG="v$version"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if [ "$DRY_RUN" = true ]; then exit 0; fi
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match $TAG."
-            exit 1
-          fi
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::Publish from main."
-            exit 1
-          fi
-          if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1 && [ "$(git rev-list -n 1 "$TAG")" != "$GITHUB_SHA" ]; then
-            echo "::error::$TAG already points at another commit. Use a new version."
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$TAG points at a commit that is not on main. Release from main."
-            exit 1
-          fi
-
-      - name: Check the app version
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          app="$(node -p "require('../app/package.json').version")"
-          if [ "$app" != "$version" ]; then
-            echo "::error::app/package.json has version $app, but chemclaw-bot/package.json has $version. Give both the same version."
-            exit 1
-          fi
-
-      - run: npm ci --no-fund --no-audit
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: market-runtime-*
-          merge-multiple: true
-          path: chemclaw-bot/runtime/bundled
-      - run: npm run harness
-      - run: npm test
-      - run: node scripts/build-client.mjs --check
-      - run: npm run lint
-
-      - name: Pack (dry run)
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm pack --dry-run
-
-      - name: Prepare the draft release
-        if: github.event_name == 'push' || !inputs.dry_run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          if gh release view "$TAG" --json isDraft --jq .isDraft > "$RUNNER_TEMP/release-draft"; then
-            test "$(cat "$RUNNER_TEMP/release-draft")" = true || { echo '::error::This version is already published. Use a new version.'; exit 1; }
-          else
-            notes="../docs/releases/$TAG.md"
-            prerelease=()
-            if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
-            if [ -f "$notes" ]; then
-              gh release create "$TAG" --target "$GITHUB_SHA" --draft "${prerelease[@]}" --title "ChemClaw $TAG" --notes-file "$notes"
-            else
-              gh release create "$TAG" --target "$GITHUB_SHA" --draft "${prerelease[@]}" --title "ChemClaw $TAG" --generate-notes
-            fi
-          fi
-
-      - name: Publish
-        if: (github.event_name == 'push' || !inputs.dry_run) && vars.ENABLE_NPM_PUBLISH == 'true'
-        run: |
-          tag="$(node -p "require('./package.json').version.includes('-') ? 'next' : 'latest'")"
-          echo "Publishing $(node -p "require('./package.json').version") with the npm tag $tag"
-          npm publish --provenance --access public --tag "$tag"
-
-      # The release keeps the package file for installs without npm.
-      - name: Attach the package to the release
-        if: github.event_name == 'push' || !inputs.dry_run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          npm pack
-          gh release upload "$TAG" "chemclaw-bot-$(node -p "require('./package.json').version").tgz" --clobber
-
-  app-windows:
-    name: Desktop app installer (Windows)
-    needs: publish
+  published-to-candidate:
+    if: inputs.dry_run && github.ref_name == 'chore/release-v0.4.1-windows-acceptance'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     defaults:
       run:
-        shell: bash
-        working-directory: app
+        shell: pwsh
+    env:
+      CANDIDATE_RUN: '47308893051'
+      CANDIDATE_SHA: 2ed97abf7791df062d9016318f1b40a286de05a4
+      FIXTURE: ${{ runner.temp }}/chemclaw-upgrade-fixture
+      FEED: ${{ runner.temp }}/chemclaw-candidate-feed
+      RELEASED: ${{ runner.temp }}/chemclaw-published-app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - uses: actions/download-artifact@v4
-        with:
-          name: market-runtime-win32-x64
-          path: chemclaw-bot/runtime/bundled
-      - run: npm ci --no-fund --no-audit
-      - run: npm run dist
-      - name: Check the packaged app
-        run: node scripts/check-packed.mjs
-      - name: Validate Windows PPTX right-sidebar preview
-        run: node scripts/check-packed.mjs --office-preview-only
-      - name: Keep the installer for real-device checks
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ChemClaw-win-x64
-          path: app/dist-pack/ChemClaw-*-win-x64.exe
-          retention-days: 7
-          if-no-files-found: error
-          compression-level: 0
-
-      - name: Attach the installer to the release
-        if: github.event_name == 'push' || !inputs.dry_run
+      - name: Download the published installer and the candidate artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.publish.outputs.tag }}
         run: |
-          installer="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-win-x64.exe"
-          gh release upload "$TAG" "$installer" "$installer.blockmap" dist-pack/latest.yml --clobber
-
-  app-macos:
-    name: Desktop app DMG and ZIP (macOS ${{ matrix.arch }})
-    needs: publish
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: arm64, runner: macos-latest }
-          - { arch: x64, runner: macos-26-intel }
-    defaults:
-      run:
-        shell: bash
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/Library/Caches/electron
-            ${{ runner.temp }}/electron-builder-cache
-          key: desktop-tools-v3-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('app/package-lock.json') }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: market-runtime-darwin-${{ matrix.arch }}
-          path: chemclaw-bot/runtime/bundled
-      - run: npm ci --no-fund --no-audit
-        env:
-          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
-      - run: npm run pack
-        env:
-          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
-      - name: Create the Mac ZIP
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $run = gh api "repos/$repo/actions/runs/$env:CANDIDATE_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne $env:CANDIDATE_SHA -or $run.event -ne 'workflow_dispatch') {
+            throw 'The candidate workflow does not match the review submission'
+          }
+          gh release download v0.4.0 --repo $repo --pattern 'ChemClaw-0.4.0-win-x64.exe' --dir $env:RELEASED
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download published v0.4.0' }
+          gh run download $env:CANDIDATE_RUN --repo $repo --name ChemClaw-win-x64 --dir $env:FEED
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the dry-run candidate' }
+          $file = Get-Item (Join-Path $env:FEED 'ChemClaw-0.4.1-win-x64.exe')
+          $hex = (Get-FileHash -Algorithm SHA512 $file.FullName).Hash
+          $sha = [Convert]::ToBase64String([Convert]::FromHexString($hex))
+          @"
+          version: 0.4.1
+          files:
+            - url: $($file.Name)
+              sha512: $sha
+              size: $($file.Length)
+          path: $($file.Name)
+          sha512: $sha
+          "@ | Set-Content (Join-Path $env:FEED 'latest.yml') -Encoding utf8
+      - name: Install published v0.4.0 and seed an isolated profile
         run: |
-          folder=mac
-          if [ "${{ matrix.arch }}" = arm64 ]; then folder=mac-arm64; fi
-          app="dist-pack/$folder/ChemClaw.app"
-          zip="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-mac-${{ matrix.arch }}.zip"
-          codesign --verify --deep --strict "$app"
-          /usr/bin/time -p ditto -c -k --sequesterRsrc --keepParent --zlibCompressionLevel 6 "$app" "$zip"
-      - name: Create the Mac DMG from the same signed app
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RELEASED 'ChemClaw-0.4.0-win-x64.exe'
+          $install = Start-Process $installer -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw 'v0.4.0 install failed' }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/ChemClaw/ChemClaw.exe'
+          if ((Get-Item $app).VersionInfo.ProductVersion -notmatch '^0\.4\.0(?:\.0)?$') { throw 'Expected published v0.4.0' }
+          node app/scripts/check-v041-candidate-upgrade.mjs seed $app $env:FIXTURE chemclaw-bot/dev/mock-llm.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'The published build could not establish the baseline' }
+      - name: Upgrade via the installed app and check the same profile
         run: |
-          node scripts/render-dmg-background.mjs
-          folder=mac
-          if [ "${{ matrix.arch }}" = arm64 ]; then folder=mac-arm64; fi
-          npx --no-install electron-builder --mac dmg --${{ matrix.arch }} --prepackaged "dist-pack/$folder/ChemClaw.app" --config electron-builder.mac-dmg.yml --publish never
-      - name: Install from the zip and check
-        run: |
-          zip="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-mac-${{ matrix.arch }}.zip"
-          target="$RUNNER_TEMP/chemclaw-archive-check"
-          mkdir -p "$target"
-          ditto -x -k "$zip" "$target"
-          app="$target/ChemClaw.app"
-          exe="$app/Contents/MacOS/ChemClaw"
-          codesign --verify --deep --strict "$app"
-          expected="${{ matrix.arch }}"
-          if [ "$expected" = x64 ]; then expected=x86_64; fi
-          file -b "$exe" | grep -F "$expected"
-          node scripts/check-packed.mjs "$exe" "$RUNNER_TEMP/chemclaw-mac-ui/screen" --mac-ui
-          node scripts/check-update.mjs "$exe" 99.0.0
-      - name: Verify the Finder layout and unchanged app inside the DMG
-        run: |
-          dmg="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-mac-${{ matrix.arch }}.dmg"
-          node ../.github/scripts/check-macos-dmg-layout.mjs "$dmg" "$RUNNER_TEMP/chemclaw-dmg-layout" "$RUNNER_TEMP/chemclaw-archive-check/ChemClaw.app"
-      - name: Save macOS UI screenshots (including failures)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-ui-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/chemclaw-mac-ui/*.png
-            ${{ runner.temp }}/chemclaw-dmg-layout/*.png
-            ${{ runner.temp }}/chemclaw-dmg-layout/summary.json
-          retention-days: 7
-          if-no-files-found: warn
-      - name: Compare ZIP compression
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.benchmark_mac_zip
-        run: |
-          folder=mac
-          if [ "${{ matrix.arch }}" = arm64 ]; then folder=mac-arm64; fi
-          node scripts/benchmark-mac-zip.mjs "dist-pack/$folder/ChemClaw.app" "$RUNNER_TEMP/chemclaw-zip-benchmark"
-      - name: Keep the Mac installers for real-device checks
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ChemClaw-mac-${{ matrix.arch }}
-          path: |
-            app/dist-pack/ChemClaw-*-mac-${{ matrix.arch }}.zip
-            app/dist-pack/ChemClaw-*-mac-${{ matrix.arch }}.dmg
-          retention-days: 7
-          if-no-files-found: error
-          compression-level: 0
-      - name: Attach the Mac installers to the release
-        if: github.event_name == 'push' || !inputs.dry_run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.publish.outputs.tag }}
-        run: |
-          zip="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-mac-${{ matrix.arch }}.zip"
-          dmg="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-mac-${{ matrix.arch }}.dmg"
-          gh release upload "$TAG" "$zip" "$dmg" --clobber
-
-  app-linux:
-    name: Desktop app packages (Linux x64)
-    needs: publish
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/electron
-            ~/.cache/electron-builder
-          key: desktop-tools-v3-Linux-x64-${{ hashFiles('app/package-lock.json') }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: market-runtime-linux-x64
-          path: chemclaw-bot/runtime/bundled
-      - run: npm ci --no-fund --no-audit
-      - run: npm run dist
-      - name: Check the packaged app
-        # Ubuntu 24.04's AppArmor blocks the unprivileged user namespaces that Chromium's
-        # sandbox needs; the release runner may lift that restriction (it is its own machine).
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          xvfb-run -a node scripts/check-packed.mjs
-      - name: Check the files for the release
-        # The dry run never uploads, so it checks here that every file the release attaches exists.
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          ls -l "dist-pack/ChemClaw-$version-linux-x86_64.AppImage" "dist-pack/ChemClaw-$version-linux-amd64.deb" dist-pack/latest-linux.yml
-      - name: Keep the packages for real-device checks
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ChemClaw-linux-x64
-          path: |
-            app/dist-pack/ChemClaw-*-linux-x86_64.AppImage
-            app/dist-pack/ChemClaw-*-linux-amd64.deb
-          retention-days: 7
-          if-no-files-found: error
-          compression-level: 0
-      - name: Attach the packages to the release
-        if: github.event_name == 'push' || !inputs.dry_run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.publish.outputs.tag }}
-        # The AppImage carries its block map inside the file, so there is no .blockmap to attach.
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          gh release upload "$TAG" "dist-pack/ChemClaw-$version-linux-x86_64.AppImage" "dist-pack/ChemClaw-$version-linux-amd64.deb" dist-pack/latest-linux.yml --clobber
-
-  complete:
-    name: Publish the complete release
-    needs: [publish, app-windows, app-macos, app-linux]
-    if: github.event_name == 'push' || !inputs.dry_run
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify assets and publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.publish.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          gh release view "$TAG" --json assets --jq '.assets[] | select(.size > 0) | .name' > "$RUNNER_TEMP/assets"
-          for file in "chemclaw-bot-$version.tgz" "ChemClaw-$version-win-x64.exe" "ChemClaw-$version-win-x64.exe.blockmap" latest.yml "ChemClaw-$version-mac-arm64.zip" "ChemClaw-$version-mac-x64.zip" "ChemClaw-$version-mac-arm64.dmg" "ChemClaw-$version-mac-x64.dmg" "ChemClaw-$version-linux-x86_64.AppImage" "ChemClaw-$version-linux-amd64.deb" latest-linux.yml; do
-            grep -Fx "$file" "$RUNNER_TEMP/assets"
-          done
-          if [[ "$TAG" == *-* ]]; then
-            gh release edit "$TAG" --draft=false --prerelease --latest=false
-          else
-            gh release edit "$TAG" --draft=false --latest
-          fi
+          $ErrorActionPreference = 'Stop'
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/ChemClaw/ChemClaw.exe'
+          node app/scripts/check-update.mjs $app $env:FEED
+          if ($LASTEXITCODE -ne 0) { throw 'The published build did not consume the candidate update' }
+          $deadline = (Get-Date).AddSeconds(240)
+          do {
+            $item = Get-Item $app -ErrorAction SilentlyContinue
+            $installed = $item.VersionInfo.ProductVersion
+            if ($installed -match '^0\.4\.1(?:\.0)?$' -and !(Get-Process -Name 'ChemClaw-0.4.1*' -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Seconds 3
+          } while ((Get-Date) -lt $deadline)
+          if ($installed -notmatch '^0\.4\.1(?:\.0)?$') { throw 'Upgrade did not install the candidate version' }
+          node app/scripts/check-v041-candidate-upgrade.mjs verify $app $env:FIXTURE chemclaw-bot/dev/mock-llm.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'The candidate did not preserve the published build profile' }
