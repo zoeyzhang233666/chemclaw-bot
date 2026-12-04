@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { apply } from './legacy-runtime.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { install as installTurns } from '../src/host/turns.js'
-import { install as installParts } from '../src/host/parts.js'
+import { install as installParts, isInterruptedToolHistory } from '../src/host/parts.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 
 // A two-Bot team, optionally with b in a group Session 'gb' of room 'Ops'.
@@ -149,6 +149,97 @@ test('provider overflow opens at most two fresh parts and keeps blocked input un
   assert.equal((await bot()).contextRecovery, undefined)
   await fail('bounded-2')
   await waitFor(() => created === 3)
+})
+
+test('recognizes interrupted provider tool history, not generic errors', () => {
+  assert.equal(isInterruptedToolHistory({
+    code: 'INVALID_REQUEST', status: 400,
+    message: 'Some `tool_use` ids were found without `tool_result` blocks immediately after',
+  }), true)
+  assert.equal(isInterruptedToolHistory({
+    code: 'INVALID_REQUEST', status: 400,
+    message: "An assistant message with 'tool_calls' must be followed by tool messages",
+  }), true)
+  assert.equal(isInterruptedToolHistory({
+    code: 'INVALID_REPLAY_STATE', message: 'DeepSeek Messages history ends with unresolved tools',
+  }), true)
+  assert.equal(isInterruptedToolHistory({
+    code: 'INVALID_REQUEST', message: 'DeepSeek Messages duplicate tool call id',
+  }), true)
+  for (const failure of [
+    { code: 'INVALID_REQUEST', status: 400, message: 'model name unsupported' },
+    { code: 'INVALID_REQUEST', status: 429, message: "An assistant message with 'tool_calls' must be followed by tool messages" },
+    { code: 'CONTENT_REFUSED', status: 400, message: 'DeepSeek Messages history ends with unresolved tools' },
+    { code: 'INVALID_REQUEST', status: 400, message: 'content_filter: quoted tool_use ids were found without tool_result' },
+    { code: 'INVALID_REQUEST', status: 400, message: 'data_inspection_failed: quoted tool_use ids were found without tool_result' },
+    undefined,
+  ]) assert.equal(isInterruptedToolHistory(failure), false)
+})
+
+test('only ambiguous direct tool calls in the current assistant batch are denied', async t => {
+  const { ctx, agentOf, stop } = await start(team())
+  t.after(stop)
+  const agent = agentOf('b')
+  const standalone = agentOf('classic')
+  const observe = (who, content) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener(who.session, { type: 'assistant/message', data: { message: { content } } })
+    }
+  }
+  const tool = id => ({ type: 'tool-call', id, name: 'counter', arguments: '{}' })
+  const allow = () => Promise.resolve({ kind: 'allow' })
+  const admit = async (who, callId, extra = {}) => {
+    const decisions = await Promise.all((ctx.listeners.get('tools/pre-execute') ?? [])
+      .map(listener => listener({ agent: who, name: 'counter', callId, ...extra }, allow)))
+    return decisions.find(result => result.kind === 'deny')?.kind ?? 'allow'
+  }
+  observe(agent, [tool('duplicate'), tool('single'), tool('duplicate')])
+  observe(standalone, [tool('duplicate'), tool('duplicate')])
+  assert.deepEqual(await Promise.all([admit(agent, 'duplicate'), admit(agent, 'duplicate')]), ['deny', 'deny'])
+  assert.equal(await admit(agent, 'single'), 'allow')
+  assert.equal(await admit(agent, 'duplicate', { parent: {} }), 'allow')
+  assert.equal(await admit(standalone, 'duplicate'), 'allow')
+  observe(agent, [tool('duplicate')])
+  assert.equal(await admit(agent, 'duplicate'), 'allow')
+})
+
+test('interrupted tool history opens a clean part without replaying the failed turn', async t => {
+  const { ctx, agentOf, fire, call, home, stop } = await start(team())
+  t.after(stop)
+  let created = 0
+  const archived = []
+  ctx.sessionController.create = async () => ({ sessionId: `clean-${++created}` })
+  ctx.workspaceRegistry.archiveSession = async id => { archived.push(id) }
+  const old = agentOf('b')
+  const pending = { id: 'waiting-1', content: textBlock('check the next report'), source: { kind: 'user' } }
+  old.inbox.nextTurn.push(pending)
+  const fail = id => fire('agent/request-error', { agent: agentOf(id), failure: {
+    code: 'INVALID_REQUEST', status: 400, message: 'tool_use ids were found without tool_result',
+  } })
+  const waitFor = async predicate => {
+    for (let i = 0; i < 200 && !predicate(); i += 1) await delay(5)
+    assert.ok(predicate())
+  }
+  await fail('b')
+  await waitFor(() => archived.includes('b'))
+  const fresh = agentOf('clean-1')
+  const bot = (await call('state', {})).value.bots.find(item => item.id === 'b')
+  assert.equal(bot.sessionId, 'clean-1')
+  assert.ok(bot.parts.includes('b'))
+  assert.equal((await call('state', {})).value.bots.find(item => item.id === 'a').sessionId, 'a')
+  assert.equal(old.inbox.nextTurn.length, 0)
+  const msgs = fresh.calls.map(([, message]) => message)
+  assert.equal(msgs.length, 2)
+  assert.ok(msgs[0].source.handoff)
+  assert.notEqual(msgs[0].source.resume, true)
+  assert.match(textOf(msgs[0].content), /Do not repeat its tool actions/)
+  assert.equal(textOf(msgs[1].content), 'check the next report')
+
+  await fail('clean-1')
+  await waitFor(() => archived.includes('clean-1'))
+  await fail('clean-2')
+  assert.equal(created, 2)
+  assert.equal(JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).bots.b.contextRecovery.blocked, true)
 })
 
 test('message_bot steers by default; on an idle Bot it opens the next turn', async (t) => {
