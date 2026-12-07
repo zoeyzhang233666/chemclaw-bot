@@ -248,10 +248,6 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    env:
-      FIXTURE: ${{ runner.temp }}/chemclaw-upgrade-fixture
-      FEED: ${{ runner.temp }}/chemclaw-candidate-feed
-      RELEASED: ${{ runner.temp }}/chemclaw-published-app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -260,7 +256,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ChemClaw-windows-update-feed
-          path: ${{ env.FEED }}
+          path: ${{ runner.temp }}/chemclaw-candidate-feed
+      - name: Locate the isolated upgrade directories
+        run: |
+          "FIXTURE=$(Join-Path $env:RUNNER_TEMP 'chemclaw-upgrade-fixture')" >> $env:GITHUB_ENV
+          "FEED=$(Join-Path $env:RUNNER_TEMP 'chemclaw-candidate-feed')" >> $env:GITHUB_ENV
+          "RELEASED=$(Join-Path $env:RUNNER_TEMP 'chemclaw-published-app')" >> $env:GITHUB_ENV
       - name: Install published v0.4.0 and seed an isolated profile
         env:
           GH_TOKEN: ${{ github.token }}
