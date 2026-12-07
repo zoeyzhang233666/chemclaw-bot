@@ -20,6 +20,10 @@ on:
         description: Run every check and pack the package, but do not publish
         type: boolean
         default: true
+      verify_windows_upgrade:
+        description: Verify the Windows upgrade from published v0.4.0 (dry run only)
+        type: boolean
+        default: false
       benchmark_mac_zip:
         description: Compare macOS ZIP compression time and size (dry run only)
         type: boolean
@@ -212,6 +216,18 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Keep the candidate update feed for upgrade verification
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.verify_windows_upgrade
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChemClaw-windows-update-feed
+          path: |
+            app/dist-pack/ChemClaw-*-win-x64.exe
+            app/dist-pack/ChemClaw-*-win-x64.exe.blockmap
+            app/dist-pack/latest.yml
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Attach the installer to the release
         if: github.event_name == 'push' || !inputs.dry_run
         env:
@@ -220,6 +236,62 @@ jobs:
         run: |
           installer="dist-pack/ChemClaw-$(node -p "require('./package.json').version")-win-x64.exe"
           gh release upload "$TAG" "$installer" "$installer.blockmap" dist-pack/latest.yml --clobber
+
+  windows-upgrade:
+    name: Verify Windows upgrade from published v0.4.0
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.verify_windows_upgrade
+    needs: app-windows
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      FIXTURE: ${{ runner.temp }}/chemclaw-upgrade-fixture
+      FEED: ${{ runner.temp }}/chemclaw-candidate-feed
+      RELEASED: ${{ runner.temp }}/chemclaw-published-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: ChemClaw-windows-update-feed
+          path: ${{ env.FEED }}
+      - name: Install published v0.4.0 and seed an isolated profile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.4.0 --repo "$env:GITHUB_REPOSITORY" --pattern 'ChemClaw-0.4.0-win-x64.exe' --dir $env:RELEASED
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download published v0.4.0' }
+          $installer = Join-Path $env:RELEASED 'ChemClaw-0.4.0-win-x64.exe'
+          $install = Start-Process $installer -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw 'v0.4.0 install failed' }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/ChemClaw/ChemClaw.exe'
+          if ((Get-Item $app).VersionInfo.ProductVersion -notmatch '^0\.4\.0(?:\.0)?$') { throw 'Expected published v0.4.0' }
+          node app/scripts/check-windows-upgrade-profile.mjs seed $app $env:FIXTURE chemclaw-bot/dev/mock-llm.mjs
+      - name: Install the candidate through the updater and reopen the profile
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/ChemClaw/ChemClaw.exe'
+          $version = (Get-Content app/package.json -Raw | ConvertFrom-Json).version
+          $installerName = "ChemClaw-$version-win-x64"
+          foreach ($asset in @('latest.yml', "$installerName.exe", "$installerName.exe.blockmap")) {
+            if (!(Test-Path (Join-Path $env:FEED $asset) -PathType Leaf)) { throw "Missing candidate asset: $asset" }
+          }
+          node app/scripts/check-update.mjs $app $env:FEED
+          if ($LASTEXITCODE -ne 0) { throw 'The published build did not consume the candidate update' }
+          $expected = '^' + [regex]::Escape($version) + '(?:\.0)?$'
+          $deadline = (Get-Date).AddSeconds(240)
+          do {
+            $installed = (Get-Item $app -ErrorAction SilentlyContinue).VersionInfo.ProductVersion
+            if ($installed -match $expected -and !(Get-Process -Name $installerName -ErrorAction SilentlyContinue)) { break }
+            if ((Get-Date) -ge $deadline) { throw "Upgrade did not finish installing $version" }
+            Start-Sleep -Seconds 3
+          } while ($true)
+          node app/scripts/check-windows-upgrade-profile.mjs verify $app $env:FIXTURE chemclaw-bot/dev/mock-llm.mjs
 
   app-macos:
     name: Desktop app DMG and ZIP (macOS ${{ matrix.arch }})
